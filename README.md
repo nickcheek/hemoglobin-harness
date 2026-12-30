@@ -1,8 +1,10 @@
 # Hemoglobin
 
+**Created with [Blood lang](https://blood-lang.org/).**
+
 A personal AI agent for the Mac that is not tied to any one model. Start a task with Claude, carry on with GPT and finish on a model running on your own Mac. The conversation, memory, permissions and workflows stay with you.
 
-It is a native app written entirely in [Blood](https://blood-lang.org/), with no web view.
+It is a native Mac app with no web view. All of the app's code is written in Blood, which is also where the name comes from.
 
 ![The Hemoglobin window, with one conversation open in tabs for three models](docs/screenshot.png)
 
