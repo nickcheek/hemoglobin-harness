@@ -12,6 +12,7 @@ trap 'rm -rf "$work"' EXIT
 
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$work/Hemoglobin.iconset"
 cp "$work/Hemoglobin" "$app/Contents/MacOS/Hemoglobin"
+cp THIRD-PARTY.txt "$app/Contents/Resources/"
 
 "$work/Hemoglobin" --icon --headless-render "$work/icon.png" --frames 2 >/dev/null
 for size in 16 32 128 256 512; do
