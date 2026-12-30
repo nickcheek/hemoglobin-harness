@@ -10,6 +10,12 @@ It is a native Mac app with no web view. All of the app's code is written in Blo
 
 *The project and conversation in this picture are made up.*
 
+## NO ANALYTICS. None. Of any kind.
+
+We do not track you, and we do not care enough to track anything you're doing. Hemoglobin has no telemetry, no usage statistics, no crash reports and no server to send them to. It connects only to the model accounts you set up.
+
+Those providers, and the `claude` and `codex` programs if you use a subscription, are separate from Hemoglobin and have their own privacy policies and settings.
+
 ## Features
 
 **Models and accounts**
@@ -39,7 +45,7 @@ It is a native Mac app with no web view. All of the app's code is written in Blo
 
 **Privacy**
 - API keys stay in the macOS Keychain
-- No server, no account with us and no analytics: it talks only to the providers you set up
+- **No analytics of any kind**, no server and no account with us
 
 ## Security
 
