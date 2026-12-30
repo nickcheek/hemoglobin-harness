@@ -8,7 +8,7 @@
 
 [![Created with Blood lang](https://img.shields.io/badge/created_with-Blood_lang-B4232E)](https://blood-lang.org/) ![macOS 15 or later](https://img.shields.io/badge/macOS-15%2B-333333) ![No analytics](https://img.shields.io/badge/analytics-none-2E7D4F)
 
-[Features](#features) · [Get started](#get-started) · [Security](#security) · [Guide](docs/guide.md)
+**[Download](https://github.com/nickcheek/hemoglobin-harness/releases/latest)** · [Features](#features) · [Get started](#get-started) · [Security](#security) · [Guide](docs/guide.md)
 
 </div>
 
@@ -55,13 +55,7 @@ It is a native Mac app with no web view, and all of its code is written in [Bloo
 
 ## Get started
 
-You need a Mac with macOS 15 or later, Xcode, and Blood 0.0.28. Blood is young, so other versions may not build this. Then:
-
-```bash
-./build.sh install
-```
-
-This builds `Hemoglobin.app` here and copies it to `/Applications`. If `blood` is not on your PATH, set `BLOOD=/path/to/blood`.
+**[Download Hemoglobin](https://github.com/nickcheek/hemoglobin-harness/releases/latest)** for a Mac with Apple silicon and macOS 15 or later. Open the zip and move the app to your Applications folder. It is signed and notarized by Apple.
 
 Then press <kbd>⌘</kbd> <kbd>,</kbd> to open Accounts:
 
@@ -75,6 +69,16 @@ Then press <kbd>⌘</kbd> <kbd>,</kbd> to open Accounts:
 Any service that works like OpenAI's chat API can be added. Hemoglobin never reads the sign-in tokens of `claude` or `codex`; it only runs those programs.
 
 The **[guide](docs/guide.md)** covers everything else.
+
+### Build it yourself
+
+You need a Mac with macOS 15 or later, Xcode, and Blood 0.0.28. Blood is young, so other versions may not build this. Then:
+
+```bash
+./build.sh install
+```
+
+This builds `Hemoglobin.app` here and copies it to `/Applications`. If `blood` is not on your PATH, set `BLOOD=/path/to/blood`.
 
 ## Security
 
