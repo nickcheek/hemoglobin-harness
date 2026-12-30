@@ -2,6 +2,13 @@
 
 **Created with [Blood lang](https://blood-lang.org/).**
 
+> [!IMPORTANT]
+> **NO ANALYTICS. None. Of any kind.**
+>
+> We do not track you, and we do not care enough to track anything you're doing. Hemoglobin has no telemetry, no usage statistics, no crash reports and no server to send them to. It connects only to the model accounts you set up.
+>
+> Those providers, and the `claude` and `codex` programs if you use a subscription, are separate from Hemoglobin and have their own privacy policies and settings.
+
 A personal AI agent for the Mac that is not tied to any one model. Start a task with Claude, carry on with GPT and finish on a model running on your own Mac. The conversation, memory, permissions and workflows stay with you.
 
 It is a native Mac app with no web view. All of the app's code is written in Blood, which is also where the name comes from.
@@ -9,12 +16,6 @@ It is a native Mac app with no web view. All of the app's code is written in Blo
 ![The Hemoglobin window, with one conversation open in tabs for three models](docs/screenshot.png)
 
 *The project and conversation in this picture are made up.*
-
-## NO ANALYTICS. None. Of any kind.
-
-We do not track you, and we do not care enough to track anything you're doing. Hemoglobin has no telemetry, no usage statistics, no crash reports and no server to send them to. It connects only to the model accounts you set up.
-
-Those providers, and the `claude` and `codex` programs if you use a subscription, are separate from Hemoglobin and have their own privacy policies and settings.
 
 ## Features
 
