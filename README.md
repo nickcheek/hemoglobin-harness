@@ -64,7 +64,7 @@ It is a native Mac app with no web view, and all of its code is written in [Bloo
 | **Processor use when idle** | none measured once it settles |
 | **Delay added to each piece of a reply** | about 1 millisecond |
 
-<sub>Version 1.0 on an M4 Max with macOS 27.3. Slower Macs will take longer, and memory grows with use. The reply delay leaves out the network and the model. Subscriptions also run the <code>claude</code> or <code>codex</code> program, which is not counted here.</sub>
+<sub>Version 1.0 on an M4 Max with macOS 27.3. Slower Macs will take longer, and memory grows with use. The reply delay leaves out the network and the model. Subscriptions also run a helper program, <code>claude</code> or <code>codex</code>, whose memory is not counted here.</sub>
 
 ## Get started
 
