@@ -1,0 +1,224 @@
+/// Threads and accounts on disk. Each thread is one JSON file, so opening Hemoglobin reads only the
+/// small index and the thread being shown. API keys are never written here; they live in the
+/// Keychain.
+namespace hemoglobin
+
+/// What one account has seen of a thread, so accounts can take turns in the same conversation.
+@derive(std.Json)
+pub struct Track {
+    pub account: str
+    pub session: str = ""
+    pub rev: u64 = 0
+    /// Entries before this index are known to the account.
+    pub synced: u64 = 0
+    pub wires: Vec<str> = []
+    /// Whether it began without web access, because the project's rules forbid going outside.
+    pub shut: bool = false
+    /// Which version of Hemoglobin's memory it was last told.
+    pub memory: str = ""
+    /// Which version of the pinned files it has.
+    pub pins: str = ""
+    /// The first row that is in its own history. Earlier ones were retold to it.
+    pub from: u64 = 0
+    /// What Hemoglobin told a plan program about the project, since its history is not kept here.
+    pub told: Vec<str> = []
+    /// The size of the last request and reply, as the provider counted them.
+    pub used: u64 = 0
+    pub out: u64 = 0
+    /// What a plan program says it adds by itself.
+    pub parts: Vec<Part> = []
+}
+
+@derive(std.Json)
+pub struct Part { pub name: str, pub tokens: u64 = 0 }
+
+/// One transcript row as saved. `kind` is user, assistant, thinking, tool, notice or error.
+@derive(std.Json)
+pub struct Row {
+    pub kind: str
+    pub text: str = ""
+    pub id: str = ""
+    pub name: str = ""
+    pub title: str = ""
+    pub status: str = ""
+    /// A tool call's id after its turn is over.
+    pub mark: str = ""
+    /// The start of what a reading tool found, to tell other models. `text` only says how much there was.
+    pub read: str = ""
+    /// On a user row, the account that answered it.
+    pub by: str = ""
+    /// Left out of what models are sent.
+    pub off: bool = false
+}
+
+@derive(std.Json)
+pub struct Thread {
+    pub id: str
+    pub title: str = ""
+    pub cwd: str
+    pub account: str
+    pub model: str = ""
+    pub effort: str = "medium"
+    pub mode: str = "workspace"
+    pub rows: Vec<Row> = []
+    pub tracks: Vec<Track> = []
+    pub input: u64 = 0
+    pub cached: u64 = 0
+    pub output: u64 = 0
+    /// Millionths of a dollar spent through API keys.
+    pub cost: u64 = 0
+    /// Whether this tab's model hands out work to others.
+    pub lead: bool = false
+    /// Files whose current contents every model here is given.
+    pub pins: Vec<str> = []
+    /// Instructions and notes switched off in this tab.
+    pub muted: Vec<str> = []
+    /// A record of each request, for the session check.
+    pub turns: Vec<Turn> = []
+}
+
+@derive(std.Json)
+pub struct Listing {
+    pub id: str
+    pub title: str
+    pub cwd: str
+    pub updated: u64 = 0
+    /// The thread this tab belongs to, or empty for the thread's first tab.
+    pub group: str = ""
+    pub account: str = ""
+    pub model: str = ""
+    /// Made by an orchestrating tab, for the tasks it gives this model.
+    pub helper: bool = false
+}
+
+/// One action the user always allows, in one folder.
+@derive(std.Json)
+pub struct Grant { pub cwd: str, pub rule: str, pub title: str, pub detail: str = "" }
+
+@derive(std.Json)
+pub struct SavedAccount {
+    pub id: str
+    pub name: str
+    pub backend: str
+    pub base_url: str = ""
+    pub models: Vec<str> = []
+    pub has_key: bool = false
+    /// Whether an orchestrating tab may hand work to this account.
+    pub helper: bool = true
+}
+
+@derive(std.Json)
+pub struct Settings {
+    pub accounts: Vec<SavedAccount> = []
+    pub threads: Vec<Listing> = []
+    /// Choices carried into the next new thread.
+    pub account: str = ""
+    pub cwd: str = ""
+    pub mode: str = "workspace"
+    pub always: Vec<Grant> = []
+    /// What agents may do, project by project.
+    pub rules: Vec<Rules> = []
+}
+
+fn preset(id: str, name: str, b: Backend, url: str, models: Vec<str>) -> SavedAccount {
+    SavedAccount { id: id.clone(), name: name.clone(), backend: b.tag(), base_url: url.clone(), models: models.clone() }
+}
+
+pub fn default_accounts() -> Vec<SavedAccount> {
+    let claude: Vec<str> = ["claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5", "claude-fable-5-2"]
+    let gpt: Vec<str> = ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"]
+    [
+        preset("claude-plan", "Claude plan", .ClaudePlan, "", claude)
+        preset("chatgpt-plan", "ChatGPT plan", .ChatGptPlan, "", gpt)
+        preset("anthropic", "Claude API", .Anthropic, "https://api.anthropic.com", claude)
+        preset("openai", "OpenAI API", .Responses, "https://api.openai.com/v1", gpt)
+        preset("experiential", "Experiential Labs", .Chat, "https://api.experientiallabs.ai/v1", [])
+        preset("obliteration", "Obliteration AI", .Chat, "https://api.obliterationai.com/v1", ["uncensored"])
+        preset("local", "Ollama on this Mac", .Chat, "http://127.0.0.1:11434/v1", [])
+    ]
+}
+
+fn thread_path(m: Machine, id: str) -> str { std.path.join(m.data, "threads/$id.json") }
+
+pub fn load_settings(m: Machine) -> Settings needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(std.path.join(m.data, "settings.json")) ?? ""
+    let s: Settings = std.json.decode<Settings>(text) ?? Settings {}
+    for a in default_accounts() {
+        if !s.accounts.any({ x => x.id == a.id }) { s.accounts.push(a.clone()) }
+    }
+    s
+}
+
+/// Makes the folder for saved threads, closed to every other user of this Mac.
+pub fn prepare(m: Machine) needs { std.sys.Fs, std.sys.Process } {
+    let _ = try std.sys.Fs.make_dir_all(std.path.join(m.data, "threads"))
+    let _ = try std.sys.Fs.make_dir_all(m.loose())
+    let lock = std.sys.command("/bin/chmod")
+    lock.args = ["700", m.data.clone()]
+    let _ = try std.sys.Process.run_status(lock)
+}
+
+/// Saves `text` in full or not at all.
+fn save(m: Machine, path: str, text: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.make_dir_all(std.path.join(m.data, "threads"))) is .Ok(_) && (try std.sys.Fs.write_atomic(path, text)) is .Ok(_)
+}
+
+pub fn save_settings(m: Machine, s: Settings) -> bool needs { std.sys.Fs } {
+    save(m, std.path.join(m.data, "settings.json"), std.json.encode(s))
+}
+
+pub fn save_thread(m: Machine, t: Thread) -> bool needs { std.sys.Fs } {
+    save(m, thread_path(m, t.id), std.json.encode(t))
+}
+
+pub fn load_thread(m: Machine, id: str) -> Option<Thread> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(thread_path(m, id)) ?? ""
+    let t = std.json.decode<Thread>(text) ?? return .None
+    // A tool still marked running was cut off when the app closed.
+    for r in mut t.rows { if r.status == "running" || r.status == "queued" { r.status = "failed" } }
+    .Some(t)
+}
+
+/// Opens a thread from the list. One with no messages yet has no file, so it is made again from
+/// its entry. Nothing means a saved file is missing or damaged.
+pub fn reopen(m: Machine, l: Listing) -> Option<Thread> needs { std.sys.Fs } {
+    if load_thread(m, l.id) is .Some(t) { return .Some(t) }
+    if l.updated != 0 || (std.sys.Fs.exists(thread_path(m, l.id)) ?? true) { return .None }
+    .Some(Thread { id: l.id.clone(), cwd: l.cwd.clone(), account: l.account.clone(), model: l.model.clone() })
+}
+
+/// Dollars per million tokens as (fresh input, cached input, output), in thousandths.
+fn price(model: str) -> (u64, u64, u64) {
+    if model.starts_with("claude-opus") { return (4000, 200, 20_000) }
+    if model.starts_with("claude-sonnet") { return (2000, 100, 10_000) }
+    if model.starts_with("claude-haiku") { return (100, 10, 500) }
+    if model.starts_with("claude-fable") { return (8000, 200, 40_000) }
+    if model.starts_with("gpt-6.3-astra") { return (8000, 400, 40_000) }
+    if model.starts_with("gpt-6.2-sol") { return (2000, 100, 10_000) }
+    if model.starts_with("gpt-6.1-terra") { return (1000, 50, 5000) }
+    if model.starts_with("gpt-6-luna") { return (100, 10, 500) }
+    if model == "uncensored" { return (150, 150, 500) }
+    (0, 0, 0)
+}
+
+/// Estimated cost in millionths of a dollar.
+pub fn cost_of(model: str, u: Usage) -> u64 {
+    let (fresh, cached, out) = price(model)
+    ((u.input - std.num.min(u.cached, u.input)) * fresh + u.cached * cached + u.output * out) / 1000
+}
+
+test "threads and settings survive a save, and costs add up" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("hemoglobin")?
+        defer std.test.TempDir.close_quiet(move d)
+        let m = Machine { data: d.path().clone(), ..Machine.read() }
+        let t = Thread { id: "a", cwd: "/x", account: "openai", rows: [Row { kind: "tool", text: "é\n", status: "running" }] }
+        assert save_thread(m, t)
+        let back = load_thread(m, "a") ?? Thread { id: "", cwd: "", account: "" }
+        assert back.rows[0].text == "é\n" && back.rows[0].status == "failed"
+        assert load_settings(m).accounts.len() == 7
+        assert load_thread(m, "missing").is_none()
+        assert cost_of("claude-opus-5-6", Usage { input: 1_000_000, cached: 0, output: 1_000_000 }) == 24_000_000
+        assert cost_of("claude-sonnet-5-6", Usage { input: 1000, cached: 1000, output: 0 }) == 100
+    }
+}

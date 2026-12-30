@@ -1,0 +1,317 @@
+/// Orchestration, used only in tabs where the user switched it on. The tab's own model leads: it
+/// answers with a plan, Hemoglobin runs each task on the model the plan names, and the lead gets the
+/// results back. Everything travels as ordinary messages, so any account can lead or help.
+namespace hemoglobin
+
+const MAX_ROUNDS: u64 = 6
+const MAX_TASKS: u64 = 12
+const FENCE: str = "```hemoglobin-plan"
+
+@derive(Copy, Eq)
+pub enum Stage { Waiting, Working, Done, Failed }
+
+/// One piece of a plan, handed to one model.
+pub struct Task {
+    pub title: str
+    pub account: str
+    pub model: str
+    pub effort: str
+    pub text: str
+    /// Places in the plan of the tasks that must finish first.
+    pub after: Vec<u64> = []
+    pub stage: Stage = .Waiting
+    pub run: u64 = 0
+    pub result: str = ""
+}
+
+/// The work a lead has under way.
+pub struct Crew {
+    pub thread: str
+    pub began: u64
+    pub round: u64 = 0
+    pub tasks: Vec<Task> = []
+    /// Messages the user added while the helpers worked.
+    pub notes: Vec<str> = []
+}
+
+pub fn App.crew_of(s: App, thread: str) -> Option<u64> {
+    for i in 0..s.crews.len() { if s.crews[i].thread == thread { return .Some(i) } }
+    .None
+}
+
+/// Whether a tab is working, itself or through helpers.
+pub fn App.busy(s: App, thread: str) -> bool { s.run_of(thread).is_some() || s.crew_of(thread).is_some() || s.wanted.any({ w => w.thread == thread }) }
+
+/// What the lead is told about a model, judged only by its price.
+fn describe(a: SavedAccount, model: str) -> str {
+    let (fresh, _, out) = price(model)
+    let tier = if is_local(a.base_url) { "runs on this Mac, free" } else if out == 0 { "strengths unknown" } else if out >= 40_000 { "top tier" } else if out >= 20_000 { "very capable" } else if out >= 10_000 { "capable, mid-priced" } else if out >= 5000 { "lighter" } else { "small and fast" }
+    let bill = if backend_of(a).is_plan() { "included in the user's subscription" } else if out > 0 { "paid, ${money(fresh * 1000)} in and ${money(out * 1000)} out per million tokens" } else if is_local(a.base_url) { "no charge" } else { "paid, price unknown" }
+    "- ${a.id}/$model: $tier; $bill"
+}
+
+fn roster(s: App) -> str {
+    let out: Vec<str> = []
+    for i in 0..s.settings.accounts.len() {
+        let a = s.settings.accounts[i].clone()
+        if !s.ready(i) || !a.helper { continue }
+        // Services list every model they have, with the well-known ones first.
+        for n in 0..std.num.min(a.models.len(), 8) { out.push(describe(a, a.models[n])) }
+    }
+    std.text.join(out, "\n")
+}
+
+/// Instructions placed ahead of the user's words in a tab that orchestrates.
+pub fn lead_brief(s: App) -> str {
+    let example = "{\"tasks\":[{\"title\":\"Short name\",\"model\":\"ID from the list\",\"effort\":\"low, medium or high\",\"task\":\"Full instructions\",\"after\":[]}]}"
+    """
+    <orchestration>
+    You lead this thread. Decide which parts of the request to do yourself and which to hand to other models, and choose the best model for each part.
+
+    If the request is small, or splitting it would not help, do it yourself and write no plan. To hand out work, end your reply with one block exactly like this, then stop:
+
+    $FENCE
+    $example
+    ```
+
+    Rules:
+    - Tasks are numbered from 1. "after" lists the numbers of tasks that must finish first. Other tasks run at the same time in the same folder, so never let two of them change the same files.
+    - A helper sees only its instructions and the results of the tasks it comes after. Include the goal, the files, the limits and how to check the work.
+    - Pick the cheapest model that will do the part well. Prefer one included in a subscription over a paid one of similar strength. Use a stronger model for hard reasoning or risky changes. Follow any preference the user has stated.
+    - Use at most $MAX_TASKS tasks in a plan.
+    - You then get the results. Check them, and either send another plan or give the user the final answer, saying briefly which model did what.
+
+    Models:
+    ${roster(s)}
+    </orchestration>
+    """
+}
+
+/// Reads a plan. A task that names a model Hemoglobin cannot use is kept, already failed, so the lead hears why.
+fn read_plan(s: App, plan: str) -> Vec<Task> {
+    let list = jget(jparse(plan), "tasks")
+    let out: Vec<Task> = []
+    for i in 0..std.num.min(list.len(), MAX_TASKS) {
+        let .Some(v) = list.at_view(i) else { continue }
+        let id = jstr(v, "model")
+        let cut = std.text.find(id, "/") ?? 0
+        let effort = jstr(v, "effort")
+        let t = Task {
+            title: jstr(v, "title"), account: id[..cut].clone(), model: id[std.num.min(cut + 1, id.len())..].clone()
+            effort: if effort == "low" || effort == "high" { effort } else { "medium" }, text: jstr(v, "task")
+        }
+        if t.title.is_empty() { t.title = "Task ${i + 1}" }
+        let after = jget(v, "after")
+        for n in 0..after.len() {
+            if after.at_view(n) is .Some(x) && x.as_u64() is .Some(d) && d > 0 && d <= list.len() { t.after.push(d - 1) }
+        }
+        let known = false
+        for a in 0..s.settings.accounts.len() {
+            let x = s.settings.accounts[a].clone()
+            if x.id == t.account && x.helper && s.ready(a) && x.models.contains(t.model) { known = true }
+        }
+        if !known || t.text.is_empty() {
+            t.stage = .Failed
+            t.result = if known { "This task had no instructions." } else { "No model called “$id” is available. Use an ID from the list." }
+        }
+        out.push(t)
+    }
+    out
+}
+
+fn task_id(round: u64, n: u64) -> str { "crew-$round-$n" }
+
+/// Shows a task's progress in the lead's thread.
+fn mark(mut s: App, c: u64, n: u64) {
+    let .Some(t) = s.find(s.crews[c].thread) else { return }
+    let x = s.crews[c].tasks[n].clone()
+    if tool_row(s.loaded[t], task_id(s.crews[c].round, n)) is .Some(i) {
+        s.loaded[t].rows[i].status = match x.stage { .Waiting => "queued", .Working => "running", .Done => "ok", .Failed => "failed" }
+        s.loaded[t].rows[i].text = x.result
+    }
+}
+
+/// Called when the lead's turn ends well. Returns whether it handed out work.
+pub fn follow_plan(h: Hub, mut s: App, t: u64, plan: str, late: Vec<str>)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, ui.desktop.CredentialHost, ui.desktop.Host }
+{
+    let .Some(c) = s.crew_of(s.loaded[t].id) else { return }
+    s.crews[c].notes.append_cloned(late)
+    s.crews[c].round += 1
+    if s.crews[c].round > MAX_ROUNDS {
+        s.loaded[t].rows.push(row("notice", "Stopped after $MAX_ROUNDS rounds of tasks. Say “continue” to go on."))
+        let _ = try s.crews.remove(c)
+        return
+    }
+    let tasks = read_plan(s, plan)
+    if tasks.is_empty() { tasks.push(Task { title: "Plan", account: "", model: "", effort: "", text: "", stage: .Failed, result: "The plan could not be read. Send valid JSON in the form shown." }) }
+    for n in 0..tasks.len() {
+        let who = if tasks[n].model.is_empty() { "" } else { "${tasks[n].model} · " }
+        s.loaded[t].rows.push(Row { kind: "tool", id: task_id(s.crews[c].round, n), name: "delegate", title: "$who${tasks[n].title}", status: "queued" })
+    }
+    s.crews[c].tasks = move tasks
+    for n in 0..s.crews[c].tasks.len() { mark(mut s, c, n) }
+}
+
+/// Starts every task that can start, and hands the results back once none are left.
+pub fn advance(h: Hub, mut s: App)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, ui.desktop.CredentialHost, ui.desktop.Host }
+{
+    let c: u64 = 0
+    while c < s.crews.len() {
+        let id = s.crews[c].thread.clone()
+        if s.run_of(id).is_none() && !step(h, mut s, c) { let _ = try s.crews.remove(c) } else { c += 1 }
+    }
+}
+
+/// Moves one crew on. Returns false when it is over.
+fn step(h: Hub, mut s: App, c: u64) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, ui.desktop.CredentialHost, ui.desktop.Host }
+{
+    let .Some(t) = s.find(s.crews[c].thread) else { return false }
+    // A skipped task can free the ones behind it, so look again until nothing changes.
+    let again = true
+    while again {
+        again = false
+        for n in 0..s.crews[c].tasks.len() {
+            if s.crews[c].tasks[n].stage != .Waiting { continue }
+            let (ready, broken) = (true, false)
+            for d in s.crews[c].tasks[n].after {
+                let stage = s.crews[c].tasks[d].stage
+                if stage == .Failed { broken = true }
+                if stage != .Done { ready = false }
+            }
+            if broken {
+                s.crews[c].tasks[n].stage = .Failed
+                s.crews[c].tasks[n].result = "Skipped, because a task it comes after failed."
+                mark(mut s, c, n)
+                again = true
+            } else if ready && s.runs.len() < TURN_LANES {
+                assign(h, mut s, c, n)
+                mark(mut s, c, n)
+                again = true
+            }
+        }
+    }
+    let (waiting, working) = (false, false)
+    for x in s.crews[c].tasks {
+        if x.stage == .Waiting { waiting = true }
+        if x.stage == .Working { working = true }
+    }
+    if working { return true }
+    if waiting {
+        // Other threads may be using every lane. Otherwise these tasks wait for each other.
+        if s.runs.len() >= TURN_LANES { return true }
+        for n in 0..s.crews[c].tasks.len() { if s.crews[c].tasks[n].stage == .Waiting {
+            s.crews[c].tasks[n].stage = .Failed
+            s.crews[c].tasks[n].result = "Skipped, because these tasks wait for each other."
+            mark(mut s, c, n)
+        } }
+    }
+    let _ = save_thread(h.sys, s.loaded[t])
+    let prompt = report(s, c)
+    s.crews[c].notes = []
+    send(h, mut s, t, prompt, "", "") != 0
+}
+
+fn report(s: App, c: u64) -> str {
+    let out = "Results of your plan:\n\n"
+    for n in 0..s.crews[c].tasks.len() {
+        let x = s.crews[c].tasks[n].clone()
+        out.push("<task number=\"${n + 1}\" title=${q(x.title)} model=${q("${x.account}/${x.model}")} status=\"${if x.stage == .Done { "finished" } else { "failed" }}\">\n${x.result}\n</task>\n\n")
+    }
+    if !s.crews[c].notes.is_empty() { out.push("The user added while you waited:\n${std.text.join(s.crews[c].notes, "\n\n")}\n\n") }
+    out.push(if s.crews[c].round >= MAX_ROUNDS { "Give the user the final answer now. Do not send another plan." } else { "Check these. Then send another hemoglobin-plan block, or give the user the final answer." })
+    out
+}
+
+/// Gives task `n` to a helper tab for its model, making one if none is free.
+fn assign(h: Hub, mut s: App, c: u64, n: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, ui.desktop.CredentialHost }
+{
+    let boss = s.crews[c].thread.clone()
+    let .Some(b) = s.find(boss) else { return }
+    let lead = s.loaded[b].clone()
+    let x = s.crews[c].tasks[n].clone()
+    let home = boss.clone()
+    for l in s.settings.threads { if l.id == boss { home = home_of(l) } }
+    let id = ""
+    for l in s.settings.threads {
+        if l.helper && home_of(l) == home && l.account == x.account && l.model == x.model && s.run_of(l.id).is_none() { id = l.id.clone() }
+    }
+    if !id.is_empty() && s.find(id).is_none() {
+        if load_thread(h.sys, id) is .Some(old) { s.loaded.push(old) } else { id = "" }
+    }
+    if id.is_empty() {
+        id = fresh_id(s)
+        s.loaded.push(Thread { id: id.clone(), title: lead.title.clone(), cwd: lead.cwd.clone(), account: x.account.clone(), model: x.model.clone() })
+        s.settings.threads.push(Listing { id: id.clone(), title: lead.title.clone(), cwd: lead.cwd.clone(), updated: now_ms(), group: home, account: x.account.clone(), model: x.model.clone(), helper: true })
+    }
+    let t = s.find(id) ?? return
+    s.loaded[t].cwd = lead.cwd.clone()
+    s.loaded[t].effort = x.effort.clone()
+    // Each task starts with a clean memory; its rows stay for the user to read.
+    s.loaded[t].tracks = []
+    s.loaded[t].rows.push(row("user", x.text))
+    s.loaded[t].mode = if lead.mode == "full" { s.settings.mode.clone() } else { lead.mode.clone() }
+    let _ = save_thread(h.sys, s.loaded[t])
+    let _ = save_settings(h.sys, s.settings)
+    // A helper may do what the tab it works for may do, and only while it does.
+    s.loaded[t].mode = lead.mode.clone()
+
+    let prompt = "You are helping with one part of a larger job. Others may be working in this folder at the same time, so change only what your task covers. Finish with a short report: what you did or found, which files you changed, what you checked, and anything left open.\n\nYour task:\n${x.text}\n"
+    for d in x.after { prompt.push("\nResult of “${s.crews[c].tasks[d].title}”, which came before yours:\n${s.crews[c].tasks[d].result}\n") }
+    let run = send(h, mut s, t, prompt, "", boss)
+    s.crews[c].tasks[n].run = run
+    s.crews[c].tasks[n].stage = if run == 0 { .Failed } else { .Working }
+    if run == 0 {
+        s.crews[c].tasks[n].result = last_words(s.loaded[t], true)
+        stand_down(mut s, t)
+    }
+}
+
+/// Takes back Full access lent to a helper for one task.
+pub fn stand_down(mut s: App, t: u64) { if s.loaded[t].mode == "full" { s.loaded[t].mode = s.settings.mode.clone() } }
+
+/// A helper's final reply, or what went wrong.
+fn last_words(t: Thread, error: bool) -> str {
+    let i = t.rows.len()
+    while i > 0 {
+        i -= 1
+        let r = t.rows[i].clone()
+        if r.kind == "user" { break }
+        if r.kind != (if error { "error" } else { "assistant" }) { continue }
+        let most: u64 = 20_000
+        return if r.text.len() > most { "${r.text[..r.text.floor_char_boundary(most)]}\n[Cut short]" } else { r.text }
+    }
+    if error { "It stopped without saying why." } else { "It finished without a report." }
+}
+
+/// Records how a helper's run ended. A `next` run means the user's own message kept it going.
+pub fn helper_done(h: Hub, mut s: App, run: u64, t: u64, ok: bool, next: u64) {
+    for c in 0..s.crews.len() { for n in 0..s.crews[c].tasks.len() {
+        if s.crews[c].tasks[n].run != run || s.crews[c].tasks[n].stage != .Working { continue }
+        if next != 0 {
+            s.crews[c].tasks[n].run = next
+            continue
+        }
+        let stopped = h.stopped(run)
+        s.crews[c].tasks[n].stage = if ok && !stopped { .Done } else { .Failed }
+        s.crews[c].tasks[n].result = if stopped { "The user stopped this task. Do not start it again unless they ask." } else { last_words(s.loaded[t], !ok) }
+        mark(mut s, c, n)
+    } }
+}
+
+/// Stops the lead of `thread` and every helper working for it.
+pub fn disband(h: Hub, mut s: App, thread: str) {
+    let .Some(c) = s.crew_of(thread) else { return }
+    for r in s.runs { if r.boss == thread { h.stop(r.id) } }
+    for n in 0..s.crews[c].tasks.len() {
+        let stage = s.crews[c].tasks[n].stage
+        if stage == .Done || stage == .Failed { continue }
+        s.crews[c].tasks[n].stage = .Failed
+        s.crews[c].tasks[n].result = "Stopped."
+        mark(mut s, c, n)
+    }
+    let _ = try s.crews.remove(c)
+}

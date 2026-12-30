@@ -1,0 +1,25 @@
+namespace hemoglobin
+
+test "a real program's answer is read, including Claude Code's sign-in" {
+    provide { std.sys.Host } {
+        assert (output_of(std.sys.argv_command(["/bin/echo", "hello"])) ?? "").trim() == "hello"
+        let d = std.test.TempDir.with_prefix("hemoglobin")?
+        defer std.test.TempDir.close_quiet(move d)
+        let m = Machine.read()
+        m.home = d.path().clone()
+        let bin = std.path.join(d.path(), ".local/bin")
+        let fake = std.path.join(bin, "claude")
+        let _ = output_of(std.sys.argv_command(["/bin/mkdir", "-p", bin]))
+        for (answer, ok, detail) in [
+            (r#"{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max"}"#, true, "Signed in, max plan"),
+            (r#"{"loggedIn":false,"authMethod":"none"}"#, false, "Not signed in"),
+            (r#"{"loggedIn":true,"authMethod":"api_key"}"#, false, "Not signed in"),
+            ("", false, "Claude Code did not answer"),
+        ] {
+            std.sys.Fs.write(fake.clone(), std.bytes.of_str("#!/bin/sh\necho '$answer'\n"))?
+            let _ = output_of(std.sys.argv_command(["/bin/chmod", "+x", fake.clone()]))
+            let (got, said) = claude_status(m)
+            assert got == ok && said == detail
+        }
+    }
+}

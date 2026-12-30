@@ -1,0 +1,140 @@
+namespace hemoglobin
+
+priv fn test_job(cwd: str, mode: Mode) -> Job {
+    Job {
+        run: 1
+        account: Account { id: "t", name: "t", backend: .Chat }
+        model: "m", effort: "low", mode, cwd: cwd.clone(), prompt: "", catch_up: "", wires: [], session: ""
+    }
+}
+
+priv fn call(h: Hub, job: Job, name: str, input: str) -> ToolResult
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net }
+{ run_tool(h, job, "id", name, jparse(input)) }
+
+test "file tools edit inside the folder and refuse ambiguous edits" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("hemoglobin")?
+        defer std.test.TempDir.close_quiet(move t)
+        let h = Hub.open()?
+        defer h.close()
+        let cwd = real_path(Machine.read(), "/", t.path())
+        let job = test_job(cwd, .Workspace)
+        assert call(h, job, "write_file", r#"{"path":"a/b.txt","content":"one\ntwo\ntwo\n"}"#).status is .Ok
+        assert call(h, job, "edit_file", r#"{"path":"a/b.txt","old_text":"two","new_text":"x"}"#).status is .Failed
+        assert call(h, job, "edit_file", r#"{"path":"a/b.txt","old_text":"one","new_text":"1"}"#).status is .Ok
+        assert std.sys.Fs.read_text(std.path.join(cwd, "a/b.txt"))? == "1\ntwo\ntwo\n"
+        assert call(h, job, "read_file", r#"{"path":"a/b.txt","offset":2,"limit":1}"#).text.starts_with("2\ttwo\n[1 more")
+        assert call(h, job, "read_file", r#"{"path":"~/.ssh/id_rsa"}"#).status is .Failed
+        assert call(h, job, "nope", "{}").status is .Failed
+        let ro = test_job(cwd, .ReadOnly)
+        assert call(h, ro, "write_file", r#"{"path":"c","content":""}"#).status is .Failed
+        assert call(h, ro, "shell", r#"{"command":"echo hi > c; ls"}"#).text.contains("not permitted")
+    }
+}
+
+test "the sandbox blocks writes elsewhere, the network, secrets and git hooks" {
+    provide { std.sys.Host } {
+        let home = Machine.read().home
+        let base = std.path.join(home, "Library/Caches/hemoglobin-sandbox-test")
+        std.sys.Fs.make_dir_all(std.path.join(base, "ws/.git/hooks"))?
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let h = Hub.open()?
+        defer h.close()
+        let job = test_job(real_path(Machine.read(), "/", std.path.join(base, "ws")), .Workspace)
+        let ok = call(h, job, "shell", r#"{"command":"echo hi > in.txt && cat in.txt"}"#)
+        assert ok.status is .Ok && ok.show == "hi\n"
+        assert call(h, job, "shell", r#"{"command":"echo hi > ../out.txt"}"#).status is .Failed
+        assert !std.sys.Fs.exists(std.path.join(base, "out.txt"))?
+        assert call(h, job, "shell", r#"{"command":"echo hi > .git/hooks/pre-commit"}"#).status is .Failed
+        // Nor through a repository further in, nor by swapping the whole `.git` folder.
+        std.sys.Fs.make_dir_all(std.path.join(base, "ws/sub/.git/hooks"))?
+        assert call(h, job, "shell", r#"{"command":"echo hi > sub/.git/hooks/pre-commit"}"#).status is .Failed
+        assert call(h, job, "shell", r#"{"command":"mv .git g && echo hi > g/hooks/pre-commit && mv g .git"}"#).status is .Failed
+        assert call(h, job, "shell", r#"{"command":"echo hi > .git/index.lock && mv .git/index.lock .git/index"}"#).status is .Ok
+        assert call(h, job, "read_file", r#"{"path":"~/.SSH/id_rsa"}"#).text.contains("holds keys")
+        assert is_secret(Machine.read(), std.path.join(home, "library/keychains/x")) && !is_secret(Machine.read(), std.path.join(home, "code/x"))
+        assert in_git("/a/b/.GIT/hooks/x") && in_git("/a/.git") && !in_git("/a/.github/x")
+        assert is_local("http://localhost:1234/v1") && is_local("http://127.0.0.1:80") && !is_local("http://localhost:x@example.com/") && !is_local("http://localhost:")
+        assert call(h, job, "shell", r#"{"command":"ln -s .. up && echo hi > up/out.txt"}"#).status is .Failed
+        assert call(h, job, "shell", r#"{"command":"curl -sS -m 3 https://example.com"}"#).status is .Failed
+        assert call(h, job, "shell", r#"{"command":"ls ~/Library/Keychains"}"#).status is .Failed
+        assert call(h, job, "shell", r#"{"command":"/usr/bin/open -a Calculator"}"#).status is .Failed
+        assert call(h, job, "shell", r#"{"command":"/usr/bin/osascript -e 'return 1'"}"#).status is .Failed
+        assert call(h, job, "shell", r#"{"command":"sleep 5","timeout_seconds":1}"#).text.contains("Timed out")
+        // The link made above must not carry a file write out of the folder: with nobody to approve
+        // it, a stopped turn declines.
+        assert real_path(Machine.read(), job.cwd, "up/x") == std.path.join(real_path(Machine.read(), "/", base), "x")
+    }
+}
+
+test "full access runs anywhere without asking" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("hemoglobin")?
+        defer std.test.TempDir.close_quiet(move t)
+        let other = std.test.TempDir.with_prefix("hemoglobin")?
+        defer std.test.TempDir.close_quiet(move other)
+        let h = Hub.open()?
+        defer h.close()
+        // Any approval would wait forever here, since nobody answers.
+        let job = test_job(real_path(Machine.read(), "/", t.path()), .Full)
+        assert call(h, job, "shell", "{\"command\":\"echo hi > '${other.path()}/x' && cat '${other.path()}/x'\"}").text.contains("hi")
+        assert call(h, job, "write_file", "{\"path\":\"${other.path()}/y\",\"content\":\"yo\"}").status is .Ok
+        assert call(h, job, "applescript", r#"{"script":"return 6 * 7"}"#).text.contains("42")
+    }
+}
+
+test "threads without a folder can use their work area but not Hemoglobin's own files" {
+    provide { std.sys.Host } {
+        // The real places, because the rules are about them. Nothing of the user's is touched.
+        let m = Machine.read()
+        m.data = std.path.join(m.home, "Library/Application Support/Hemoglobin")
+        std.sys.Fs.make_dir_all(m.loose())?
+        let h = Hub.open()?
+        defer h.close()
+        let job = test_job(m.loose(), .Workspace)
+        let probe = std.path.join(m.loose(), "hemoglobin-self-test.txt")
+        defer { let _ = try std.sys.Fs.remove(probe) }
+        let ran = call(h, job, "shell", r#"{"command":"echo hi > hemoglobin-self-test.txt && cat hemoglobin-self-test.txt"}"#)
+        assert ran.status is .Ok && ran.show == "hi\n"
+        assert call(h, job, "read_file", r#"{"path":"hemoglobin-self-test.txt"}"#).status is .Ok
+        assert call(h, job, "read_file", r#"{"path":"../Hemoglobin/settings.json"}"#).status is .Failed
+        assert call(h, job, "shell", r#"{"command":"cat ../Hemoglobin/settings.json"}"#).status is .Failed
+    }
+}
+
+test "project rules hold for every tool, even with full access" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("hemoglobin")?
+        defer std.test.TempDir.close_quiet(move t)
+        let h = Hub.open()?
+        defer h.close()
+        let top = real_path(Machine.read(), "/", t.path())
+        let cwd = std.path.join(top, "work")
+        std.sys.Fs.make_dir_all(cwd)?
+        std.sys.Fs.write(std.path.join(cwd, "a.txt"), std.bytes.of_str("one"))?
+        std.sys.Fs.write(std.path.join(top, "other.txt"), std.bytes.of_str("x"))?
+        let job = test_job(cwd, .Full)
+
+        // Nothing here may wait for an answer: a denied action is refused at once.
+        job.rules = Rules { edit: "deny", outside: "deny", apps: "deny", commands: [CommandRule { what: "git push", say: "deny" }] }
+        assert call(h, job, "write_file", r#"{"path":"b.txt","content":"x"}"#).text.contains("rules")
+        assert call(h, job, "edit_file", r#"{"path":"a.txt","old_text":"one","new_text":"two"}"#).text.contains("rules")
+        assert call(h, job, "read_file", r#"{"path":"../other.txt"}"#).text.contains("rules")
+        assert call(h, job, "read_file", r#"{"path":"a.txt"}"#).status is .Ok
+        assert call(h, job, "applescript", r#"{"script":"return 1"}"#).text.contains("rules")
+        assert call(h, job, "look_at_screen", "{}").text.contains("rules")
+        assert call(h, job, "shell", r#"{"command":"git -C . push"}"#).text.contains("rules")
+        assert call(h, job, "shell", r#"{"command":"ls","unrestricted":true}"#).text.contains("rules")
+        assert call(h, job, "shell", r#"{"command":"cat a.txt; echo two > a.txt"}"#).text.contains("not permitted")
+        assert std.sys.Fs.read_text(std.path.join(cwd, "a.txt"))? == "one" && !(std.sys.Fs.exists(std.path.join(cwd, "b.txt")) ?? true)
+
+        // Only going outside is closed: work inside carries on, and the sandbox holds.
+        job.rules = Rules { outside: "deny" }
+        assert call(h, job, "shell", r#"{"command":"echo two > a.txt; cat a.txt"}"#).status is .Ok
+        assert call(h, job, "shell", r#"{"command":"curl -sm2 http://127.0.0.1:9 || echo no > ~/hemoglobin-test-leak"}"#).text.contains("not permitted")
+        assert call(h, job, "write_file", r#"{"path":"../other.txt","content":"y"}"#).text.contains("rules")
+        assert std.sys.Fs.read_text(std.path.join(top, "other.txt"))? == "x"
+        assert request_body(.Anthropic, "m", "high", [], "", true, true).contains("web_fetch") && !request_body(.Anthropic, "m", "high", [], "", true, false).contains("web_fetch")
+    }
+}

@@ -1,0 +1,173 @@
+/// Draws a model's Markdown as plain rows of text.
+namespace hemoglobin
+
+/// One drawable piece of a message.
+pub enum Piece {
+    Head(str)
+    Para(str)
+    Bullet { mark: str, text: str, depth: u64 }
+    Code { lang: str, text: str }
+    Quote(str)
+    /// Rows of cells; the first row is the heading.
+    Table(Vec<Vec<str>>)
+    Rule
+}
+
+/// How a stretch of text inside a paragraph is drawn.
+pub enum Look { Plain, Strong, Code, Link(str) }
+
+pub struct Span { pub text: str, pub look: Look }
+
+fn find_from(line: str, needle: str, at: u64) -> Option<u64> {
+    let i = at
+    while i + needle.len() <= line.len() {
+        if line.is_char_boundary(i) && line[i..].starts_with(needle) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Splits a line into plain, bold, code and link stretches. Marks without a partner stay as typed.
+pub fn spans(line: str) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let run = ""
+    let i: u64 = 0
+    while i < line.len() {
+        let rest = line[i..]
+        if rest.starts_with("`") {
+            if find_from(line, "`", i + 1) is .Some(e) && e > i + 1 {
+                if !run.is_empty() { out.push(Span { text: run.clone(), look: .Plain }) }
+                run = ""
+                out.push(Span { text: line[i + 1..e].clone(), look: .Code })
+                i = e + 1
+                continue
+            }
+        } else if rest.starts_with("**") {
+            if find_from(line, "**", i + 2) is .Some(e) && e > i + 2 {
+                if !run.is_empty() { out.push(Span { text: run.clone(), look: .Plain }) }
+                run = ""
+                for x in spans(line[i + 2..e]) { out.push(if x.look is .Plain { Span { text: x.text.clone(), look: .Strong } } else { Span { text: x.text.clone(), look: x.look.clone() } }) }
+                i = e + 2
+                continue
+            }
+        } else if rest.starts_with("[") {
+            if find_from(line, "](", i + 1) is .Some(m) && find_from(line, ")", m + 2) is .Some(e) {
+                let url = line[m + 2..e].clone()
+                if url.starts_with("https://") || url.starts_with("http://") {
+                    if !run.is_empty() { out.push(Span { text: run.clone(), look: .Plain }) }
+                    run = ""
+                    out.push(Span { text: line[i + 1..m].clone(), look: .Link(url) })
+                    i = e + 1
+                    continue
+                }
+            }
+        }
+        let end = i + 1
+        while end < line.len() && !line.is_char_boundary(end) { end += 1 }
+        run.push(line[i..end])
+        i = end
+    }
+    if !run.is_empty() { out.push(Span { text: run, look: .Plain }) }
+    out
+}
+
+fn cells(line: str) -> Vec<str> {
+    let t = line.trim().clone()
+    let from: u64 = if t.starts_with("|") { 1 } else { 0 }
+    let to = if t.len() > from && t.ends_with("|") { t.len() - 1 } else { t.len() }
+    let out: Vec<str> = []
+    let inner = t[from..to].clone()
+    for c in inner.split("|") { out.push(c.trim().clone()) }
+    out
+}
+
+/// True for the `|---|:--:|` line under a table's heading.
+fn is_table_rule(row: Vec<str>) -> bool {
+    for c in row {
+        if c.is_empty() { return false }
+        for i in 0..c.len() { if c.byte(i) != 45 && c.byte(i) != 58 { return false } }
+    }
+    true
+}
+
+fn number_end(s: str) -> u64 {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) >= 48 && s.byte(i) <= 57 { i += 1 }
+    if i > 0 && s[i..].starts_with(". ") { i + 1 } else { 0 }
+}
+
+pub fn pieces(text: str) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let para = ""
+    let code = ""
+    let lang = ""
+    let fenced = false
+    for line in text.lines() {
+        let t = line.trim()
+        if t.starts_with("```") {
+            if fenced { out.push(.Code { lang: lang.clone(), text: code.trim_end() }) } else {
+                if !para.is_empty() { out.push(.Para(para.clone())) }
+                lang = t[3..].trim().clone()
+            }
+            para = ""
+            code = ""
+            fenced = !fenced
+            continue
+        }
+        if fenced {
+            code.push("$line\n")
+            continue
+        }
+        let digits = number_end(t)
+        let bullet = t.starts_with("- ") || t.starts_with("* ") || t.starts_with("+ ")
+        let table = t.starts_with("|")
+        let special = t.is_empty() || t.starts_with("#") || t.starts_with("> ") || t == "---" || bullet || digits > 0 || table
+        if special && !para.is_empty() {
+            out.push(.Para(para.clone()))
+            para = ""
+        }
+        if t.is_empty() { continue }
+        if table {
+            let row = cells(t)
+            let rows: Vec<Vec<str>> = []
+            if out.len() > 0 && out[out.len() - 1] is .Table(before) { rows = before.clone() }
+            if !rows.is_empty() { let _ = try out.pop() }
+            if rows.is_empty() || !is_table_rule(row) { rows.push(row) }
+            out.push(.Table(rows))
+        } else if t.starts_with("#") {
+            let k: u64 = 0
+            while k < t.len() && t.byte(k) == b"#"[0] { k += 1 }
+            out.push(.Head(t[k..].trim().clone()))
+        } else if t == "---" { out.push(.Rule) } else if t.starts_with("> ") { out.push(.Quote(t[2..].clone())) } else if bullet {
+            out.push(.Bullet { mark: "•", text: t[2..].trim().clone(), depth: (line.len() - line.trim_start().len()) / 2 })
+        } else if digits > 0 {
+            out.push(.Bullet { mark: t[..digits].clone(), text: t[digits..].trim().clone(), depth: (line.len() - line.trim_start().len()) / 2 })
+        } else {
+            if !para.is_empty() { para.push(" ") }
+            para.push(t)
+        }
+    }
+    if fenced { out.push(.Code { lang, text: code.trim_end() }) }
+    if !para.is_empty() { out.push(.Para(para.clone())) }
+    out
+}
+
+test "markdown splits into pieces" {
+    let p = pieces("# Hi **you**\n\nOne\ntwo `a*b`\n\n- x\n  - y\n1. z\n```sh\nls -l\n\npwd\n```\nend\n")
+    assert p.len() == 7
+    assert p[0] is .Head("Hi **you**") && p[1] is .Para("One two `a*b`")
+    assert p[3] is .Bullet { depth: 1, .. } && p[5] is .Code { text: "ls -l\n\npwd", .. }
+    // A block still being streamed shows as code before its closing fence arrives.
+    assert pieces("```\nabc")[0] is .Code { text: "abc", .. }
+}
+
+test "bold, code, links and tables are recognised" {
+    let x = spans("a **b `c`** 2 ** 3 [d](https://e.f) [g](javascript:h)")
+    assert x[1].text == "b " && x[1].look is .Strong
+    assert x[2].text == "c" && x[2].look is .Code
+    assert x[3].text == " 2 ** 3 " && x[4].look is .Link("https://e.f")
+    assert x.len() == 6 && x[5].text.contains("javascript")
+    let p = pieces("| A | B |\n|---|:-:|\n| 1 | 2 |\n")
+    assert p.len() == 1 && p[0] is .Table(_)
+    if p[0] is .Table(rows) { assert rows.len() == 2 && rows[1][1] == "2" }
+}

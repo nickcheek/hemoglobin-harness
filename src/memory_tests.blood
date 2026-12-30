@@ -1,0 +1,91 @@
+namespace hemoglobin
+
+test "models add to a project's memory, but never touch what the user wrote" {
+    let b = Book { root: "/p" }
+    assert b.put("never", "Do not touch production.", "", 1) && b.put("decision", "Uses Redis.", "gpt", 1) && b.put("bug", "Mine", "", 1)
+    assert !b.put("bug", " mine ", "gpt", 2)
+    let said = r#"{"add":[{"kind":"debt","note":"Two date libraries."},{"kind":"nonsense","note":"x"},{"kind":"bug","note":"key is sk-ant-abc"}],
+        "update":[{"id":"m2","note":"Uses Redis for jobs."},{"id":"m1","note":"Production is fine."},{"id":"m3","note":"Theirs"}],"remove":["m1","m3"]}"#
+    let made = b.learn_from(said, "claude", 5)
+    assert made.len() == 2 && b.notes.len() == 4
+    assert b.notes[0].text == "Do not touch production." && b.notes[1].text == "Uses Redis for jobs." && b.notes[1].by == "claude" && b.notes[2].text == "Mine"
+    assert b.learn_from("not json", "x", 1).is_empty()
+    assert b.learn_from(r#"{"remove":["m2"]}"#, "claude", 5).len() == 1 && b.notes.len() == 3
+    // What does not fit is left out, rules last of all.
+    for i in 0..60 { let _ = b.put("bug", "$i ${std.text.repeat("long ", 150)}", "gpt", 1) }
+    let told = b.told()
+    assert told.len() < 27_000 && told.contains("Do not touch production.") && told.contains("left out")
+}
+
+test "every model is told the same memory and rules, and told again only when they change" {
+    provide { std.sys.Host, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory } {
+        let d = std.test.TempDir.with_prefix("hemoglobin")?
+        defer std.test.TempDir.close_quiet(move d)
+        let h = Hub.open()?
+        defer h.close()
+        h.sys.data = d.path().clone()
+        let m = h.sys.clone()
+        let root = std.path.join(d.path(), "work")
+        let sub = std.path.join(root, "src")
+        std.sys.Fs.make_dir_all(std.path.join(root, ".git"))?
+        std.sys.Fs.make_dir_all(sub)?
+        assert project_root(m, sub) == root
+
+        // Notes from before books are kept.
+        std.sys.Fs.write(std.path.join(m.data, "memory.md"), std.bytes.of_str("- Prefers tabs\n"))?
+        for id in ["openai", "anthropic"] { ui.desktop.CredentialHost.set("Hemoglobin", id, "sk-test-key")? }
+        let s = sample()
+        let cmds = ui.Cmds.new<Msg>()
+        let at = s.find("t") ?? 0
+        s.loaded[at].cwd = sub.clone()
+
+        s.field.set("Hello")
+        update(h, mut s, .Submit, mut cmds)
+        let fence = "```"
+        reply(h, mut s, s.runs[0].id, "Done.\n\n${fence}hemoglobin-memory\n{\"add\":[{\"kind\":\"decision\",\"note\":\"Uses Redis.\"}]}\n$fence", true)
+        let n = s.loaded[at].rows.len()
+        assert s.loaded[at].rows[n - 2].text == "Done." && s.loaded[at].rows[n - 1].title == "Remembered 1 thing about this project"
+        assert load_book(m, root).notes.len() == 1
+
+        // The model that learned it is not told again. One new to the project is told everything.
+        let k = track_of(mut s.loaded[at], s.loaded[at].account.clone())
+        let knows = s.loaded[at].tracks[k].memory.clone()
+        assert recall(m, sub, Rules { root: root.clone() }, [], mut knows).is_empty()
+        let fresh = ""
+        let told = recall(m, sub, Rules { root: root.clone() }, [], mut fresh)
+        assert told.contains("Uses Redis.") && told.contains("Prefers tabs")
+
+        // Edits on the page reach a model that already knew the rest, and rules come along.
+        on_page(m, mut s, .Open(true), mut cmds)
+        assert s.book.root == root && s.book.notes.len() == 1
+        on_page(m, mut s, .Pin("m1"), mut cmds)
+        on_page(m, mut s, .Edit("new:never"), mut cmds)
+        s.page.field.set("Push to main")
+        on_page(m, mut s, .Keep, mut cmds)
+        on_page(m, mut s, .Rules(true), mut cmds)
+        s.page.field.set("git push")
+        on_page(m, mut s, .AddCommand, mut cmds)
+        on_page(m, mut s, .Command { i: 0, say: "deny" }, mut cmds)
+        on_page(m, mut s, .Say { i: 2, say: "deny" }, mut cmds)
+        let rules = rules_for(m, s.settings, sub)
+        assert rules.outside == "deny" && rules.on_command("git push", false, .Full) is .Deny
+        let again = recall(m, sub, rules, [], mut knows)
+        assert again.contains("Memory has changed") && again.contains("Push to main") && again.contains("`git push`: deny")
+        assert recall(m, sub, rules, [], mut knows).is_empty()
+
+        // Deleting can be undone, and other projects have none of it.
+        on_page(m, mut s, .Drop("m1"), mut cmds)
+        assert load_book(m, root).notes.len() == 1
+        on_page(m, mut s, .Undo, mut cmds)
+        assert load_book(m, root).notes.len() == 2
+        let elsewhere = ""
+        assert !recall(m, d.path(), rules_for(m, s.settings, d.path()), [], mut elsewhere).contains("Uses Redis.")
+
+        // With learning off, a reply's block is dropped and changes nothing.
+        on_page(m, mut s, .Learning, mut cmds)
+        s.field.set("More")
+        update(h, mut s, .Submit, mut cmds)
+        reply(h, mut s, s.runs[0].id, "Ok.\n\n${fence}hemoglobin-memory\n{\"remove\":[\"m1\"],\"add\":[{\"kind\":\"bug\",\"note\":\"No\"}]}\n$fence", true)
+        assert load_book(m, root).notes.len() == 2 && s.loaded[at].rows[s.loaded[at].rows.len() - 1].text == "Ok."
+    }
+}

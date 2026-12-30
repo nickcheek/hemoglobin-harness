@@ -1,0 +1,255 @@
+/// The page that shows what the next message will carry, and lets the user cut it down.
+namespace hemoglobin
+
+pub enum LookMsg {
+    Open(bool)
+    Group(str)
+    Piece(u64)
+    /// Leaves something out, or puts it back.
+    Toggle(str)
+    PinFile
+    Unpin(str)
+    Copy
+    /// Begins the model's own history again from the shortened transcript.
+    Fresh
+}
+
+pub struct Viewer {
+    pub open: bool = false
+    pub sheet: Sheet = Sheet {}
+    pub switches: Vec<Slice> = []
+    pub group: str = ""
+    pub piece: Option<u64> = .None
+}
+
+const GROUPS: [str; 11] = [
+    "Instructions", "Tools", "Project notes", "Memory and rules", "Pinned files", "Files read", "Tool results", "Tool calls", "Thinking", "Your messages", "Replies",
+]
+
+/// Works the page out again after something changed.
+fn refresh(m: Machine, mut s: App) needs { std.sys.Fs, std.sys.Clock } {
+    if !s.look.open { return }
+    let .Some(t) = s.thread() else {
+        s.look.open = false
+        return
+    }
+    s.look.sheet = inspect(m, s.settings, s.loaded[t])
+    s.look.switches = switches(m, s.loaded[t])
+}
+
+pub fn on_look(m: Machine, mut s: App, move msg: LookMsg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ui.desktop.Host } {
+    let .Some(t) = s.thread() else { return }
+    match msg {
+        .Open(on) => {
+            s.look = Viewer { open: on }
+            if !on { return cmds.focus(composer_id()) }
+            s.accounts_open = false
+            s.impact.open = false
+            s.shelf.open = false
+            s.probe.open = false
+            s.page.open = false
+            return refresh(m, mut s)
+        }
+        .Group(g) => {
+            s.look.group = if s.look.group == g { "" } else { g.clone() }
+            s.look.piece = .None
+            return
+        }
+        .Piece(i) => {
+            s.look.piece = if s.look.piece is .Some(n) && n == i { .None } else { .Some(i) }
+            return
+        }
+        .Copy => return copy_text(exact_request(m, s.settings, s.loaded[t], s.field.value))
+        _ => {}
+    }
+    if s.busy(s.loaded[t].id) {
+        s.note = "Wait for this turn to finish first."
+        return
+    }
+    match move msg {
+        .Toggle(key) => {
+            if key.starts_with("row:") {
+                let i = std.text.parse_u64(key[4..]) ?? 0
+                if i < s.loaded[t].rows.len() { s.loaded[t].rows[i].off = !s.loaded[t].rows[i].off }
+            } else if s.loaded[t].muted.contains(key) { s.loaded[t].muted.retain({ k => k != key }) } else { s.loaded[t].muted.push(key) }
+            // Nothing can be taken out of a history already sent, so every model here begins a new one.
+            s.loaded[t].tracks = []
+        }
+        .PinFile => {
+            let picked = ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                title: .Some("Choose a file every model here should have"), prompt: .Some("Pin"), can_choose_files: true, can_choose_directories: false
+            }) catch { _ => .None }
+            for p in picked ?? [] {
+                let at = real_path(m, "/", p)
+                if holds_keys(m, at) { s.note = "Hemoglobin does not send that file, because it may hold keys or private data." } else if !s.loaded[t].pins.contains(at) { s.loaded[t].pins.push(at) }
+            }
+        }
+        .Unpin(p) => {
+            s.loaded[t].pins.retain({ x => x != p })
+            s.loaded[t].tracks = []
+        }
+        _ => { s.loaded[t].tracks = [] }
+    }
+    s.look.piece = .None
+    // A thread nobody has written in yet is saved with its first message.
+    if !s.loaded[t].rows.is_empty() && !save_thread(m, s.loaded[t]) { s.note = "Could not save this thread. Check free disk space." }
+    refresh(m, mut s)
+}
+
+/// A token count in few characters.
+pub fn short_count(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    if n < 10_000 { return "${n / 1000}.${n % 1000 / 100}k" }
+    if n < 1_000_000 { return "${n / 1000}k" }
+    "${n / 1_000_000}.${n % 1_000_000 / 100_000}M"
+}
+
+/// The pieces of a group, largest first.
+fn members(sheet: Sheet, group: str, place: Place) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..sheet.pieces.len() { if sheet.pieces[i].place == place && (group.is_empty() || sheet.pieces[i].group == group) { out.push(i) } }
+    out.sort_by_key({ i => 1_000_000_000 - std.num.min(sheet.pieces[i].tokens, 1_000_000_000) })
+    out
+}
+
+pub fn look_page(s: App, mut v: ui.View<Msg>) {
+    let k = ink()
+    let .Some(t) = s.thread() else { return }
+    let sheet = s.look.sheet
+    let plan = backend_of(s.settings.accounts[s.account_at(s.loaded[t].account)]).is_plan()
+    let wide = std.num.min(700.0, v.width() - SIDE - 56.0)
+    let page = v.style(ui.Style { pad: ui.Insets { left: (v.width() - SIDE - wide) / 2.0, top: 52.0, right: 0.0, bottom: 40.0 } })
+    v.scroll("look", ui.Box { h: .Fill, style: page }) { mut v => v.col("in", ui.Box { w: .Fixed { pt: wide }, gap: 10.0 }) { mut v =>
+        v.row("top", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            write(mut v, "title", "What ${if s.loaded[t].model.is_empty() { "the model" } else { s.loaded[t].model }} is sent", 24.0, ui.FACE_SEMIBOLD, k.text)
+            v.space()
+            soft_button(mut v, "done", "Done", false, .Look(.Open(false)))
+        }
+        let price = if plan { "It counts against your plan, not a bill." } else if sheet.cost_uncached == 0 { "Hemoglobin does not know this model’s price." } else if sheet.cost < sheet.cost_uncached { "That is ${money(sheet.cost)} to read if the provider still has the earlier part cached, or ${money(sheet.cost_uncached)} if not." } else { "That is ${money(sheet.cost_uncached)} to read." }
+        write(mut v, "total", "Your next message carries about ${short_count(sheet.total)} tokens before your own words. $price", 14.0, ui.FACE_REGULAR, k.soft)
+        write(mut v, "how", if sheet.used == 0 { "These are estimates until the model has answered once." } else if sheet.measured && !plan { "The last request was ${short_count(sheet.used)} tokens by the provider’s count, and the sizes below are adjusted to match it." } else { "The program last counted ${short_count(sheet.used)} tokens. Sizes of single pieces are estimates." }, 12.5, ui.FACE_REGULAR, k.faint)
+        v.row("tools", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            soft_button(mut v, "fresh", "Shorten old tool output", false, .Look(.Fresh))
+            soft_button(mut v, "copy", if plan { "Copy what Hemoglobin adds" } else { "Copy the exact request" }, false, .Look(.Copy))
+        }
+        if !s.note.is_empty() { write(mut v, "note", s.note, 12.5, ui.FACE_REGULAR, k.accent) }
+
+        heading(mut v, "fills", "What fills it", "Open a line to see its pieces, largest first. The eye leaves a piece out for every model in this tab.")
+        let most: u64 = 1
+        let sums: Vec<u64> = []
+        for g in GROUPS {
+            let sum: u64 = 0
+            for i in members(sheet, g, .Sent) { sum += sheet.pieces[i].tokens }
+            most = std.num.max(most, sum)
+            sums.push(sum)
+        }
+        let card = v.style(ui.Style { bg: .Some(k.raised), radius: 12.0, border_w: 1.0, border: .Some(k.line), pad: ui.Insets.xy(8.0, 4.0) })
+        v.col("groups", ui.Box { style: card }) { mut v =>
+            for n in 0..GROUPS.len() {
+                if members(sheet, GROUPS[n], .Sent).is_empty() { continue }
+                group_part(s, mut v, GROUPS[n], GROUPS[n], .Sent, sums[n], most, wide)
+            }
+            if !members(sheet, "", .LeftOut).is_empty() { group_part(s, mut v, "out", "", .LeftOut, 0, most, wide) }
+            if !members(sheet, "", .Summarised).is_empty() { group_part(s, mut v, "summed", "", .Summarised, 0, most, wide) }
+            if !members(sheet, "", .Cut).is_empty() { group_part(s, mut v, "cut", "", .Cut, 0, most, wide) }
+        }
+
+        v.row("pins-row", ui.Box { align: .Center }) { mut v =>
+            v.col("words", ui.Box { w: .Fixed { pt: wide - 110.0 } }) { mut v => heading(mut v, "pins", "Pinned files", "Every model in this tab gets these as they are now, and again when they change.") }
+            v.space()
+            soft_button(mut v, "pin", "Pin a file", false, .Look(.PinFile))
+        }
+        if !s.loaded[t].pins.is_empty() { v.col("pins", ui.Box { style: card }) { mut v =>
+            for p in s.loaded[t].pins { v.row(p, ui.Box { align: .Center, h: .Fixed { pt: 34.0 }, gap: 8.0 }) { mut v =>
+                symbol(mut v, "icon", "pin.fill", 18.0, 11.0, k.accent)
+                write(mut v, "name", fit(mut v, p, ui.Font.sized(13.0, ui.FACE_REGULAR), wide - 90.0), 13.0, ui.FACE_REGULAR, k.text)
+                v.space()
+                icon_button(mut v, "drop", "Unpin", "xmark", 28.0, 10.0, k.soft, .None, 7.0, .Look(.Unpin(p.clone())))
+            } }
+        } }
+
+        heading(mut v, "switches-head", "Instructions", "Switch off a section of the project’s notes, or a single thing remembered, for this tab only. The project’s permission rules always apply.")
+        if s.look.switches.is_empty() { write(mut v, "none", "This project has no notes and nothing is remembered yet.", 13.0, ui.FACE_REGULAR, k.faint) } else { v.col("switches", ui.Box { style: card }) { mut v =>
+            let group = ""
+            for p in s.look.switches {
+                if p.group != group {
+                    group = p.group.clone()
+                    let pad = v.style(ui.Style { pad: ui.Insets { left: 4.0, top: 8.0, right: 0.0, bottom: 2.0 } })
+                    v.col("head-$group", ui.Box { style: pad }) { mut v => write(mut v, "t", group, 12.0, ui.FACE_SEMIBOLD, k.faint) }
+                }
+                let on = p.place is .Sent
+                v.row(p.key, ui.Box { align: .Center, h: .Fixed { pt: 32.0 }, gap: 8.0 }) { mut v =>
+                    let font = ui.Font.sized(13.0, ui.FACE_REGULAR)
+                    let st = v.style(ui.Style { pad: ui.Insets { left: 4.0, top: 0.0, right: 0.0, bottom: 0.0 } })
+                    v.col("name", ui.Box { w: .Fixed { pt: wide - 130.0 }, style: st }) { mut v => write(mut v, "t", fit(mut v, p.title, font, wide - 140.0), 13.0, ui.FACE_REGULAR, if on { k.text } else { k.faint }) }
+                    v.space()
+                    hug(mut v, "size", short_count(p.tokens), 12.0, k.faint)
+                    eye(mut v, p.title, p.key, on)
+                }
+            }
+        } }
+        write(mut v, "cost", "A model’s history cannot be edited once sent. Leaving something out, or shortening, makes each model start again from this transcript with long tool output cut to 4,000 characters, so the next message is not cached.", 12.5, ui.FACE_REGULAR, k.faint)
+    } }
+}
+
+fn eye(mut v: ui.View<Msg>, title: str, key: str, on: bool) {
+    let k = ink()
+    icon_button(mut v, "eye", if on { "Leave out $title" } else { "Put back $title" }, if on { "eye" } else { "eye.slash" }, 28.0, 11.5, if on { k.soft } else { k.accent }, .None, 7.0, .Look(.Toggle(key.clone())))
+}
+
+/// One line of the list with its bar, and its pieces when it is open.
+fn group_part(s: App, mut v: ui.View<Msg>, id: str, group: str, place: Place, sum: u64, most: u64, wide: f32) {
+    let k = ink()
+    let list = members(s.look.sheet, group, place)
+    let open = s.look.group == id
+    let name = match place { .Sent => group, .LeftOut => "Left out by you", .Summarised => "Replaced by a summary", .Cut => "Too old to fit" }
+    let st = v.style(ui.Style { radius: 7.0, hover_bg: .Some(k.wash), pad: ui.Insets.xy(6.0, 0.0) })
+    v.row("g-$id", ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, gap: 10.0, style: st }) { mut v =>
+        press(mut v, "$name, ${list.len()} pieces", .Look(.Group(id.clone())))
+        symbol(mut v, "fold", if open { "chevron.down" } else { "chevron.right" }, 12.0, 9.0, k.faint)
+        v.col("name", ui.Box { w: .Fixed { pt: 175.0 } }) { mut v =>
+            v.decorative()
+            write(mut v, "t", name, 13.5, ui.FACE_REGULAR, if place is .Sent { k.text } else { k.soft })
+        }
+        let room = wide - 350.0
+        v.col("bar", ui.Box { w: .Fixed { pt: room } }) { mut v =>
+            v.decorative()
+            if place is .Sent {
+                let fill = v.style(ui.Style { bg: .Some(k.accent.with_alpha(0.75)), radius: 3.0 })
+                v.rect("fill", ui.Box { w: .Fixed { pt: std.num.max(2.0, room * sum.to_f32() / most.to_f32()) }, h: .Fixed { pt: 6.0 }, style: fill })
+            }
+        }
+        v.space()
+        hug(mut v, "count", "${list.len()}", 12.0, k.faint)
+        v.decorative()
+        if place is .Sent {
+            hug(mut v, "sum", short_count(sum), 13.0, k.soft)
+            v.decorative()
+        }
+    }
+    if !open { return }
+    for n in 0..std.num.min(list.len(), 100) {
+        let i = list[n]
+        let p = s.look.sheet.pieces[i].clone()
+        let font = ui.Font.sized(13.0, ui.FACE_REGULAR)
+        let pad = v.style(ui.Style { pad: ui.Insets { left: 28.0, top: 0.0, right: 0.0, bottom: 0.0 } })
+        v.col("p$i", ui.Box { style: pad }) { mut v =>
+            v.row("line", ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, gap: 8.0 }) { mut v =>
+                v.row("words", ui.Box { w: .Fixed { pt: wide - 150.0 }, h: .Fixed { pt: 28.0 }, align: .Center }) { mut v =>
+                    if !p.text.is_empty() { press(mut v, "Show ${p.title}", .Look(.Piece(i))) }
+                    write(mut v, "t", fit(mut v, if p.title.is_empty() { p.group } else { p.title }, font, wide - 160.0), 13.0, ui.FACE_REGULAR, k.soft)
+                    if !p.text.is_empty() { v.decorative() }
+                }
+                v.space()
+                if p.tokens > 0 { hug(mut v, "size", short_count(p.tokens), 12.0, k.faint) }
+                if !p.key.is_empty() && !(place is .Summarised) { eye(mut v, p.title, p.key, place is .Sent) } else { v.rect("gap", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 1.0 } }) }
+            }
+            if s.look.piece is .Some(x) && x == i {
+                let most: u64 = 12_000
+                let text = p.text[..p.text.floor_char_boundary(std.num.min(p.text.len(), most))].clone()
+                code(mut v, "body", "", if text.len() < p.text.len() { "$text\n… ${p.text.len() - text.len()} more characters" } else { text })
+            }
+        }
+    }
+    if list.len() > 100 { write(mut v, "more-$id", "${list.len() - 100} smaller pieces are not shown.", 12.0, ui.FACE_REGULAR, k.faint) }
+}

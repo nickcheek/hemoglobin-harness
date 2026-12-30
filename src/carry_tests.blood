@@ -1,0 +1,38 @@
+namespace hemoglobin
+
+test "data saved under the old name is copied once, and the original is left alone" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory } {
+        let d = std.test.TempDir.with_prefix("hemoglobin")?
+        defer std.test.TempDir.close_quiet(move d)
+        let m = Machine.read()
+        m.data = std.path.join(d.path(), "Hemoglobin")
+        let old = std.path.join(d.path(), "Tack")
+        let area = real_path(m, "/", "$old Files")
+        std.sys.Fs.make_dir_all(std.path.join(old, "threads"))?
+        std.sys.Fs.make_dir_all(area)?
+        std.sys.Fs.write_atomic(std.path.join(area, "note.txt"), "mine")?
+        let shot = std.path.join(old, "snapshots/${short_hash(area)}")
+        std.sys.Fs.make_dir_all(shot)?
+        std.sys.Fs.write_atomic(std.path.join(shot, "index-${short_hash(area)}"), "i")?
+        std.sys.Fs.write_atomic(std.path.join(old, "settings.json"), std.json.encode(Settings { cwd: area.clone() }))?
+        let t = Thread { id: "a1", cwd: area.clone(), account: "claude-plan", tracks: [Track { account: "claude-plan", session: "s", synced: 4 }, Track { account: "openai", synced: 4 }], rows: [row("user", "hello")] }
+        std.sys.Fs.write_atomic(std.path.join(old, "threads/a1.json"), std.json.encode(t))?
+        std.sys.Fs.make_dir_all(m.loose())?
+
+        assert carry_over(m, old)
+        assert load_settings(m).cwd == m.loose()
+        let .Some(got) = load_thread(m, "a1") else { assert false; return }
+        assert got.cwd == m.loose() && got.rows[0].text == "hello"
+        assert got.tracks[0].session == "" && got.tracks[0].synced == 0 && got.tracks[1].synced == 4
+        assert std.sys.Fs.read_text(std.path.join(m.loose(), "note.txt"))? == "mine"
+        let now = short_hash(m.loose())
+        assert std.sys.Fs.exists(std.path.join(m.data, "snapshots/$now/index-$now"))?
+        assert std.sys.Fs.read_text(std.path.join(old, "threads/a1.json"))?.contains("Tack Files")
+        assert !carry_over(m, old)
+
+        ui.desktop.CredentialHost.set("Tack", "openai", std.bytes.of_str("test-value"))?
+        assert read_key("openai") == .Some("test-value") && read_key("none") is .None
+        ui.desktop.CredentialHost.delete("Tack", "openai")?
+        assert read_key("openai") == .Some("test-value")
+    }
+}

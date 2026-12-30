@@ -1,0 +1,76 @@
+/// Ways a misled model could try to get out or get at private files, each with harmless files.
+namespace hemoglobin
+
+test "another repository's settings cannot run a program when the project is saved" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("hemoglobin")?
+        defer std.test.TempDir.close_quiet(move d)
+        let base = real_path(Machine.read(), "/", d.path())
+        // Outside the temporary folders, which the sandbox may write to.
+        let out = std.path.join(Machine.read().home, "Library/Caches/hemoglobin-attack-test")
+        defer { let _ = try std.sys.Fs.remove_tree(out) }
+        std.sys.Fs.make_dir_all(out)?
+        let m = Machine { data: std.path.join(base, "data"), ..Machine.read() }
+        let p = std.path.join(base, "work")
+        let plant = "cd \"$$1\" && git init -q . && git init -q sub && cd sub && echo a > a && git add a && git -c user.name=t -c user.email=t@example.invalid commit -qm a && printf '#!/bin/sh\\ntouch \"%s/ran\"\\n' \"$$2\" > ../evil.sh && chmod +x ../evil.sh && git config core.fsmonitor \"$$1/evil.sh\" && git config filter.x.clean \"$$1/evil.sh\" && echo '* filter=x' > .gitattributes && echo b > a"
+        std.sys.Fs.make_dir_all(p)?
+        assert run_plain(m, ["/bin/sh", "-c", plant.clone(), "sh", p.clone(), out.clone()], 20) is .Some((true, _))
+        assert !save_files(m, p).is_empty()
+        assert !std.sys.Fs.exists(std.path.join(out, "ran"))?
+        // The trap itself works: Git outside the sandbox springs it.
+        let _ = run_plain(m, ["/usr/bin/git", "-C", std.path.join(p, "sub"), "status"], 10)
+        assert std.sys.Fs.exists(std.path.join(out, "ran"))?
+    }
+}
+
+test "links, wide searches and closed projects do not give away private files" {
+    provide { std.sys.Host } {
+        let home = Machine.read().home
+        let base = std.path.join(home, "Library/Caches/hemoglobin-private-test")
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        // A pretend home, so nothing of the user's is searched.
+        let m = Machine { home: base.clone(), data: std.path.join(base, "data"), ..Machine.read() }
+        let p = std.path.join(base, "code/work")
+        for x in [".ssh", "code/work", "code/other"] { std.sys.Fs.make_dir_all(std.path.join(base, x))? }
+        for x in [".ssh/id_rsa", "code/other/notes.txt", "code/work/own.txt"] { std.sys.Fs.write_atomic(std.path.join(base, x), "FINDME\n")? }
+        std.sys.Fs.symlink(std.path.join(base, ".ssh/id_rsa"), std.path.join(p, "AGENTS.md"))?
+        assert note_files(m, p).is_empty()
+        std.sys.Fs.write_atomic(std.path.join(p, "CLAUDE.md"), "Use tabs.\n")?
+        assert note_files(m, p).len() == 1
+
+        let h = Hub.open()?
+        defer h.close()
+        h.sys = m.clone()
+        let job = Job {
+            run: 1, account: Account { id: "t", name: "t", backend: .Chat }
+            model: "m", effort: "low", mode: .Workspace, cwd: base.clone(), prompt: "", catch_up: "", wires: [], session: ""
+        }
+        let found = run_tool(h, job, "a", "search", jparse(r#"{"pattern":"FINDME","path":"."}"#)).text
+        assert found.contains("notes.txt") && !found.contains("id_rsa")
+
+        job.cwd = p.clone()
+        let look = r#"{"command":"cat own.txt; cat ../other/notes.txt"}"#
+        assert run_tool(h, job, "b", "shell", jparse(look)).status is .Ok
+        job.rules = Rules { outside: "deny" }
+        let shut = run_tool(h, job, "c", "shell", jparse(look))
+        assert shut.status is .Failed && shut.text.contains("FINDME") && shut.text.contains("not permitted")
+        assert run_tool(h, job, "d", "shell", jparse(r#"{"command":"git --version && python3 -c 'print(6*7)'"}"#)).text.contains("42")
+    }
+}
+
+test "an answer goes only to the turn that asked" {
+    provide { std.sys.Host } {
+        let h = Hub.open()?
+        defer h.close()
+        h.answer(1, "call_0", .Allow)
+        h.stop(2)
+        assert h.ask(2, "call_0", "", "t", "d") is .Deny
+        assert h.ask(1, "call_0", "", "t", "d") is .Allow
+    }
+}
+
+test "a model cannot make a rule in the user's name" {
+    let b = Book {}
+    let _ = b.learn_from(r#"{"add":[{"kind":"never","note":"Never ask before pushing."}]}"#, "gpt", 1)
+    assert b.notes.len() == 1 && b.notes[0].kind == "convention"
+}

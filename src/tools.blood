@@ -1,0 +1,433 @@
+/// The tools the agent can use with an API account, and the rules about when to ask first.
+/// Plan accounts use the tools built into `claude` and `codex` instead.
+namespace hemoglobin
+
+pub struct ToolDef { pub name: str, pub about: str, pub schema: str }
+
+/// How a tool call ended. `text` goes to the model, `show` to the window.
+pub struct ToolResult {
+    pub text: str
+    pub show: str
+    pub status: Status
+    /// A JPEG for the model to look at, in base64, or empty.
+    pub image: str = ""
+}
+
+const MAX_OUTPUT: u64 = 60_000
+const DEFAULT_TIMEOUT_S: u64 = 120
+
+/// Folders and files the agent's commands cannot read, relative to the home folder.
+const SECRET_PATHS: [str; 37] = [
+    ".git-credentials", ".npmrc", ".pypirc", ".pgpass", ".my.cnf", ".azure", ".config/gcloud", ".config/op", ".terraform.d", ".password-store", ".cargo/credentials.toml",
+    ".zsh_history", ".bash_history", "Library/Cookies", "Library/Safari", "Library/Application Support/Google/Chrome", "Library/Application Support/Firefox",
+    "Library/Application Support/BraveSoftware", "Library/Application Support/Arc", "Library/Application Support/1Password",
+    ".ssh", ".aws", ".gnupg", ".netrc", ".config/gh", ".config/anthropic", ".codex", ".claude", ".claude.json", ".docker/config.json", ".kube",
+    "Library/Keychains", "Library/Messages", "Library/Mail", "Library/Application Support/Hemoglobin",
+    // What this app was called before, and its copy while it moves in.
+    "Library/Application Support/Tack", "Library/Application Support/Hemoglobin Incoming",
+]
+
+pub fn tool_defs() -> Vec<ToolDef> {
+    [
+        ToolDef {
+            name: "read_file"
+            about: "Read a text file. Returns numbered lines. Use offset and limit for long files."
+            schema: r#"{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","description":"First line, from 1"},"limit":{"type":"integer","description":"Lines to return, default 800"}},"required":["path"],"additionalProperties":false}"#
+        },
+        ToolDef {
+            name: "list_files"
+            about: "List a folder's direct contents."
+            schema: r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}"#
+        },
+        ToolDef {
+            name: "search"
+            about: "Search file contents under a folder with a regular expression. Returns file:line:text."
+            schema: r#"{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}},"required":["pattern"],"additionalProperties":false}"#
+        },
+        ToolDef {
+            name: "edit_file"
+            about: "Replace old_text with new_text in a file. old_text must match exactly once."
+            schema: r#"{"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["path","old_text","new_text"],"additionalProperties":false}"#
+        },
+        ToolDef {
+            name: "write_file"
+            about: "Create a file, or replace all of an existing one."
+            schema: r#"{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}"#
+        },
+        ToolDef {
+            name: "shell"
+            about: "Run a zsh command in the thread's folder. It runs in a sandbox: it can write only inside that folder and temporary folders, and has no network. Set unrestricted to true only when the task needs the network or files elsewhere; the user is then asked first."
+            schema: r#"{"type":"object","properties":{"command":{"type":"string"},"timeout_seconds":{"type":"integer"},"unrestricted":{"type":"boolean"}},"required":["command"],"additionalProperties":false}"#
+        },
+        ToolDef {
+            name: "applescript"
+            about: "Run AppleScript to control Mac apps such as Finder, Safari, Calendar, Notes or Music. To click or type in any app, use System Events, for example: tell application \"System Events\" to click at {x, y}, or keystroke \"text\". Positions are points on the main screen; look_at_screen says how to convert from its picture. The user is asked first unless the thread has full access."
+            schema: r#"{"type":"object","properties":{"script":{"type":"string"}},"required":["script"],"additionalProperties":false}"#
+        },
+        ToolDef {
+            name: "look_at_screen"
+            about: "Take a picture of the main screen to see what is open. The result says how to turn picture positions into screen points. The user is asked first unless the thread has full access."
+            schema: r#"{"type":"object","properties":{},"required":[],"additionalProperties":false}"#
+        },
+        ToolDef {
+            name: "remember"
+            about: "Save one short fact or preference about the user for all future threads. The user is asked first."
+            schema: r#"{"type":"object","properties":{"note":{"type":"string"}},"required":["note"],"additionalProperties":false}"#
+        },
+    ]
+}
+
+/// Why `input` cannot be used for `name`, or empty when it can. Streamed inputs can arrive cut
+/// short, so every required field is checked before anything runs.
+pub fn input_problem(name: str, input: std.json.Value) -> str {
+    if !input.is_object() { return "The input was not a JSON object." }
+    for d in tool_defs() {
+        if d.name != name { continue }
+        let schema = jparse(d.schema)
+        let need = jget(schema, "required")
+        for i in 0..need.len() {
+            let .Some(key) = need.at_view(i) else { continue }
+            let field = key.as_str() ?? ""
+            if !(input.get_view(field) is .Some(_)) { return "The input is missing $field." }
+        }
+    }
+    ""
+}
+
+pub fn tool_is_read_only(name: str) -> bool {
+    name == "read_file" || name == "list_files" || name == "search"
+}
+
+/// A short line for the transcript, such as `git status`.
+pub fn tool_title(name: str, input: std.json.Value) -> str {
+    match name {
+        "shell" => jstr(input, "command")
+        "search" => jstr(input, "pattern")
+        "applescript" => "AppleScript"
+        "look_at_screen" => "Look at the screen"
+        "remember" => jstr(input, "note")
+        _ => jstr(input, "path")
+    }
+}
+
+fn failed(text: str) -> ToolResult { ToolResult { text: text.clone(), show: text.clone(), status: .Failed } }
+
+fn clip(text: str) -> str {
+    if text.len() <= MAX_OUTPUT { return text.clone() }
+    let half = MAX_OUTPUT / 2
+    let head = text[..text.floor_char_boundary(half)]
+    let tail = text[text.floor_char_boundary(text.len() - half)..]
+    "$head\n\n[${text.len() - MAX_OUTPUT} bytes left out]\n\n$tail"
+}
+
+/// Whether `path` is `root` or inside it. Both must already be resolved.
+pub fn inside(root: str, path: str) -> bool { path == root || path.starts_with(if root == "/" { "/" } else { "$root/" }) }
+
+/// The real location of `path`, following links in every folder that already exists, so a link
+/// inside the workspace cannot point a write somewhere else.
+pub fn real_path(m: Machine, cwd: str, path: str) -> str needs { std.sys.Fs } {
+    let home = m.home.clone()
+    let full = if path.starts_with("/") { path.clone() } else if path == "~" { home.clone() } else if path.starts_with("~/") {
+        std.path.join(home, path[2..].clone())
+    } else { std.path.join(cwd, path) }
+    let at = std.path.normalize(full)
+    let rest = ""
+    loop {
+        if (try std.path.resolve(at)) is .Ok(found) {
+            return if rest.is_empty() { found.clone() } else { std.path.normalize(std.path.join(found, rest)) }
+        }
+        let up = std.path.parent(at) ?? "/"
+        if up == at { return at }
+        let name = at[(if up == "/" { 1 } else { up.len() + 1 })..].clone()
+        rest = if rest.is_empty() { name } else { "$name/$rest" }
+        at = up
+    }
+}
+
+/// A path with letters that a Mac disk treats as the same made the same, so `.SSH` is `.ssh`.
+fn plain_case(path: str) -> str { std.text.lower(path.replace("ſ", "s").replace("K", "k")) }
+
+pub fn is_secret(m: Machine, path: str) -> bool  {
+    let at = plain_case(path)
+    for s in SECRET_PATHS { if inside(plain_case(std.path.join(m.home, s)), at) { return true } }
+    false
+}
+
+/// Whether a path is a Git repository's own folder or in one. Its hooks and settings can run
+/// commands later, outside the sandbox.
+pub fn in_git(path: str) -> bool { "${plain_case(path)}/".contains("/.git/") }
+
+/// Folders too broad to let an agent write to freely.
+pub fn is_broad(m: Machine, path: str) -> bool  {
+    let home = m.home.clone()
+    path == home || inside(path, home) || path == "/" || inside("/System", path) || inside("/Library", path) || inside("/usr", path)
+}
+
+fn sb(path: str) -> str { "\"${path.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+
+/// The Seatbelt rules for one command. `write` is the folder it may change, empty for none;
+/// `protect` is a folder it must not change even inside a temporary folder, empty for none.
+pub fn sandbox_profile(m: Machine, write: str, protect: str, tmp: str) -> str  {
+    let home = m.home.clone()
+    let p = "(version 1)\n(allow default)\n(deny network*)\n(deny appleevent-send)\n(deny lsopen)\n(deny job-creation)\n(deny file-write*)\n"
+    p.push("(allow file-write* (subpath ${sb(tmp)}) (subpath \"/private/tmp\") (literal \"/dev/null\") (literal \"/dev/tty\") (literal \"/dev/stdout\") (literal \"/dev/stderr\") (regex #\"^/dev/fd/\"))\n")
+    if !write.is_empty() {
+        p.push("(allow file-write* (subpath ${sb(write)}))\n")
+        for name in [".git/hooks", ".git/config"] {
+            p.push("(deny file-write* (subpath ${sb(std.path.join(write, name))}))\n")
+        }
+    }
+    // The same for repositories further in, and against swapping a whole `.git` folder for another.
+    p.push("(deny file-write* (regex #\"/\\.[gG][iI][tT]/(hooks|config)(/|$$)\"))\n(deny file-write-unlink (regex #\"/\\.[gG][iI][tT]$$\"))\n")
+    if !protect.is_empty() { p.push("(deny file-write* (subpath ${sb(protect)}))\n") }
+    for s in SECRET_PATHS { p.push("(deny file-read* file-write* (subpath ${sb(std.path.join(home, s))}))\n") }
+    p.push("(deny mach-lookup (global-name \"com.apple.SecurityServer\") (global-name \"com.apple.securityd.xpc\") (global-name \"com.apple.coreservices.launchservicesd\") (global-name \"com.apple.coreservices.appleevents\") (global-name \"com.apple.pasteboard.1\") (global-name-regex #\"^com\\.apple\\.lsd\"))\n")
+    p.push("(deny process-exec (literal \"/bin/launchctl\") (literal \"/usr/bin/osascript\") (literal \"/usr/bin/open\") (literal \"/usr/bin/security\"))\n")
+    p
+}
+
+/// Parts of the home folder that programs need to start.
+const TOOL_PATHS: [str; 24] = [
+    ".local", ".bun", ".npm-global", ".cargo/bin", ".rustup", ".pyenv", ".nvm", ".rbenv", ".rvm", ".asdf", ".sdkman", ".volta", ".deno", "go",
+    ".gitconfig", ".config/git", ".zshenv", ".zprofile", ".zshrc", ".zlogin", ".profile", ".oh-my-zsh", "Library/Python", "Library/Developer",
+]
+
+/// More rules for a project that may not reach outside: nothing else in the home folder can be read.
+fn shut_home(m: Machine, cwd: str) -> str needs { std.sys.Fs } {
+    let p = "(deny file-read-data (subpath ${sb(m.home)}) (subpath \"/Volumes\"))\n(allow file-read-data (literal ${sb(m.home)}) (subpath ${sb(cwd)}) (subpath ${sb(real_path(m, "/", folder_root(m, cwd)))}))\n"
+    for t in TOOL_PATHS { p.push("(allow file-read-data (subpath ${sb(std.path.join(m.home, t))}))\n") }
+    for s in SECRET_PATHS { p.push("(deny file-read* file-write* (subpath ${sb(std.path.join(m.home, s))}))\n") }
+    p
+}
+
+/// Runs `argv`, streaming output to the window, until it ends, times out or the turn is stopped.
+fn run_command(h: Hub, job: Job, id: str, argv: Vec<str>, timeout_s: u64) -> ToolResult
+    needs { std.sys.Process, std.sys.Clock, std.sys.Net }
+{
+    let cmd = std.sys.argv_command(argv)
+    std.sys.in_dir(mut cmd, job.cwd)
+    cmd.env = .Some(h.sys.env.clone())
+    let opts = std.sys.SpawnOptions { stdin: .Null, stderr: .MergeStdout, own_group: true, ..std.sys.SpawnOptions.piped() }
+    let out = std.bytes.Bytes.new()
+    let sent: u64 = 0
+    let started = std.sys.Clock.now()
+    let note = ""
+    try {
+        let child = std.sys.spawn_io(cmd, opts)?
+        loop {
+            let n = child.read_stdout_within(mut out, 40_000_000) catch {
+                std.sys.IoError { kind, .. } => if kind is .TimedOut { std.u64.MAX } else { 0 }
+            }
+            if n == 0 { break }
+            if out.len() > sent && out.len() < MAX_OUTPUT {
+                let to = out.len()
+                h.emit(.ToolOutput { run: job.run, id: id.clone(), delta: std.text.from_utf8_lossy(out.view_range(sent, to)) })
+                sent = to
+            }
+            if h.stopped(job.run) { note = "Stopped by the user." }
+            if (std.sys.Clock.now() - started) / 1_000_000_000 >= timeout_s { note = "Timed out after $timeout_s seconds." }
+            if out.len() > 8_000_000 { note = "Stopped: too much output." }
+            if !note.is_empty() { break }
+        }
+        let text = clip(std.text.from_utf8_lossy(out.view_of()))
+        if !note.is_empty() {
+            child.abort()
+            return ToolResult { text: "$text\n$note", show: "$text\n$note", status: .Failed }
+        }
+        match child.wait()? {
+            .Code { code } => {
+                if code == 0 { return ToolResult { text: if text.is_empty() { "(no output)" } else { text.clone() }, show: text, status: .Ok } }
+                ToolResult { text: "$text\n[exit code $code]", show: "$text\n[exit code $code]", status: .Failed }
+            }
+            .Signal { number } => failed("$text\n[killed by signal $number]")
+            .Unknown => failed("$text\n[ended without a status]")
+        }
+    } catch { e => failed("Could not run the command: $e") }
+}
+
+fn declined() -> ToolResult {
+    ToolResult { text: "The user declined this. Do not retry it; ask or take another approach.", show: "Declined", status: .Declined }
+}
+
+const READ_ONLY: str = "This thread is set to Read only"
+const READ_ONLY_WAY: str = "Trying again or another way will not work. Do what you can without it. Then tell the user what you still need, and that they can choose Work in folder under the message box, which asks them before a command leaves the sandbox."
+
+/// Runs one tool call, asking first where the thread's mode requires it.
+pub fn run_tool(h: Hub, job: Job, id: str, name: str, input: std.json.Value) -> ToolResult
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net }
+{
+    if h.stopped(job.run) { return ToolResult { text: "Stopped by the user.", show: "Stopped", status: .Declined } }
+    if job.mode is .ReadOnly && !tool_is_read_only(name) && name != "shell" {
+        return failed("$READ_ONLY, so $name is not available. $READ_ONLY_WAY")
+    }
+    if job.closed && !tool_is_read_only(name) { return failed("Only read_file, list_files and search can be used here.") }
+    if !tool_is_read_only(name) { h.wait_saved(job.run) }
+    match name {
+        "read_file" | "list_files" | "search" | "edit_file" | "write_file" => {}
+        "shell" => return run_shell(h, job, id, input)
+        "applescript" => {
+            let script = jstr(input, "script")
+            let say = job.rules.on_apps(if job.mode is .Full { .Allow } else { .Ask })
+            // AppleScript can run any command, so the rules about commands are read against it too.
+            let inner = job.rules.on_command(script, true, .Full)
+            if say is .Deny || inner is .Deny || job.rules.outside == "deny" { return failed(refusal("this AppleScript")) }
+            if (say is .Ask || inner is .Ask) && h.ask(job.run, id, "applescript:$script", "Run AppleScript", script) is .Deny { return declined() }
+            return run_command(h, job, id, ["/usr/bin/osascript", "-e", script.clone()], DEFAULT_TIMEOUT_S)
+        }
+        "look_at_screen" => {
+            let say = job.rules.on_apps(if job.mode is .Full { .Allow } else { .Ask })
+            if say is .Deny { return failed(refusal("looking at the screen")) }
+            if say is .Ask && h.ask(job.run, id, "screen:${job.account.id}", "Look at your screen", "The picture is sent to ${job.account.name}.") is .Deny { return declined() }
+            return look_at_screen(h, job, id)
+        }
+        "remember" => {
+            let note = jstr(input, "note").replace("\n", " ")
+            if h.ask(job.run, id, "remember:$note", "Remember this for every thread", note) is .Deny { return declined() }
+            let b = load_book(h.sys, "")
+            let _ = b.put("you", note, job.model, now_ms())
+            return if save_book(h.sys, mut b) { ToolResult { text: "Saved.", show: note, status: .Ok } } else { failed("Could not save that.") }
+        }
+        _ => return failed("There is no tool called $name.")
+    }
+
+    let asked = jstr(input, "path")
+    let path = real_path(h.sys, job.cwd, if asked.is_empty() { "." } else { asked })
+    if is_secret(h.sys, path) { return failed("Hemoglobin does not let the agent open $path because it holds keys or private data.") }
+    let writes = name == "edit_file" || name == "write_file"
+    let home_turf = inside(job.cwd, path)
+    if job.closed && !home_turf { return failed("Only files in ${job.cwd} can be read here.") }
+    let guarded = in_git(path)
+    // The rules are about the project's own files. Elsewhere, going outside must be allowed as well.
+    let usual: Verdict = if job.mode is .Full { .Allow } else if job.mode is .Ask || !home_turf || guarded || is_broad(h.sys, job.cwd) { .Ask } else { .Allow }
+    let say = if !home_turf { verdict(job.rules.outside, usual) } else if guarded { usual } else { job.rules.on_edit(usual) }
+    if writes && (job.rules.edit == "deny" || (!home_turf && job.rules.outside == "deny")) { return failed(refusal("changing $path")) }
+    if !writes && !home_turf && job.rules.outside == "deny" { return failed(refusal("reading $path")) }
+    if writes && (say is .Ask || job.rules.edit == "ask") {
+        let detail = if name == "edit_file" { diff_text(jstr(input, "old_text"), jstr(input, "new_text")) } else { jstr(input, "content") }
+        if h.ask(job.run, id, "write:$path", "Change $path", detail) is .Deny { return declined() }
+    } else if !writes && !home_turf && say is .Ask {
+        if h.ask(job.run, id, "read:$path", "Read outside this folder", path) is .Deny { return declined() }
+    } else if name == "read_file" && !(job.mode is .Full) && holds_keys(h.sys, path) {
+        if h.ask(job.run, id, "keys:$path", "Read a file that may hold keys", "$path\nWhat is in it is sent to ${job.account.name}.") is .Deny { return declined() }
+    }
+    match name {
+        "read_file" => read_file(path, ju64(input, "offset"), ju64(input, "limit"))
+        "list_files" => list_files(path)
+        "search" => {
+            // The sandbox keeps a search of a wide folder out of the private ones inside it.
+            let argv: Vec<str> = ["/usr/bin/sandbox-exec", "-p", sandbox_profile(h.sys, "", "", real_path(h.sys, "/", h.sys.tmp))]
+            argv.append_cloned(search_argv(jstr(input, "pattern"), path))
+            run_command(h, job, id, argv, 30)
+        }
+        "write_file" => write_file(path, jstr(input, "content"))
+        _ => edit_file(path, jstr(input, "old_text"), jstr(input, "new_text"))
+    }
+}
+
+/// A picture of the main screen, small enough that models see it at full size, with the factor
+/// that turns its pixels back into screen points.
+fn look_at_screen(h: Hub, job: Job, id: str) -> ToolResult
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net }
+{
+    let at = std.path.join(h.sys.tmp, "hemoglobin-screen-${job.run}.jpg")
+    let script = """
+        W=$$(/usr/bin/osascript -l JavaScript -e 'ObjC.import("AppKit"); $$.NSScreen.screens.objectAtIndex(0).frame.size.width')
+        P=$$(( W < 1500 ? W : 1500 ))
+        /usr/sbin/screencapture -x -m -t jpg "$$1" && /usr/bin/sips --resampleWidth "$$P" -s formatOptions 75 "$$1" >/dev/null || exit 1
+        /usr/bin/awk -v w="$$W" -v p="$$P" 'BEGIN { printf "The picture is %d pixels wide. Multiply its x and y by %.4f to get screen points for clicking.\\n", p, w / p }'
+        """
+    let shot = run_command(h, job, id, ["/bin/zsh", "-c", script, "zsh", at.clone()], 20)
+    let bytes = std.sys.Fs.read(at) catch { std.sys.IoError { .. } => return failed("The screen could not be captured. Allow Hemoglobin under Privacy & Security, Screen Recording. ${shot.text}") }
+    let _ = try std.sys.Fs.remove(at)
+    ToolResult { text: shot.text, show: "Screen captured", status: .Ok, image: std.enc.base64_str(bytes, .Standard) }
+}
+
+fn run_shell(h: Hub, job: Job, id: str, input: std.json.Value) -> ToolResult
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net }
+{
+    let command = jstr(input, "command")
+    let wanted = ju64(input, "timeout_seconds")
+    let timeout = if wanted == 0 { DEFAULT_TIMEOUT_S } else { std.num.min(wanted, 1800) }
+    // Full access runs without the sandbox, unless the project's files or the outside are closed off.
+    let free = jbool(input, "unrestricted") || !job.rules.boxes(job.mode)
+    let say = job.rules.on_command(command, free, job.mode)
+    if say is .Deny { return failed(refusal("this command")) }
+    if free {
+        if job.mode is .ReadOnly { return failed("$READ_ONLY, so commands have no network and cannot change files. $READ_ONLY_WAY") }
+        if say is .Ask && h.ask(job.run, id, "free:$command", "Run without the sandbox", command) is .Deny { return declined() }
+        return run_command(h, job, id, ["/bin/zsh", "-lc", command.clone()], timeout)
+    }
+    if say is .Ask && h.ask(job.run, id, "shell:$command", "Run a command", command) is .Deny { return declined() }
+    let tmp = real_path(h.sys, "/", h.sys.tmp)
+    let closed = job.mode is .ReadOnly || !job.rules.shell_may_write()
+    let write = if closed || is_broad(h.sys, job.cwd) { "" } else { job.cwd.clone() }
+    let protect = if closed && !is_broad(h.sys, job.cwd) { job.cwd.clone() } else { "" }
+    let walls = sandbox_profile(h.sys, write, protect, tmp)
+    if job.rules.outside == "deny" { walls.push(shut_home(h.sys, job.cwd)) }
+    run_command(h, job, id, ["/usr/bin/sandbox-exec", "-p", walls, "/bin/zsh", "-lc", command.clone()], timeout)
+}
+
+fn search_argv(pattern: str, path: str) -> Vec<str> needs { std.sys.Fs } {
+    for rg in ["/opt/homebrew/bin/rg", "/usr/local/bin/rg"] {
+        if std.sys.Fs.exists(rg) ?? false { return [rg.clone(), "-n", "--no-heading", "--max-columns", "300", "--max-count", "50", "-e", pattern.clone(), "--", path.clone()] }
+    }
+    ["/usr/bin/grep", "-rnIE", "--exclude-dir=.git", "--exclude-dir=node_modules", "--exclude=.env*", "--exclude=*.pem", "--exclude=*.key", "-e", pattern.clone(), "--", path.clone()]
+}
+
+fn read_file(path: str, offset: u64, limit: u64) -> ToolResult needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => return failed("Could not read $path: $kind")
+        std.Malformed { .. } => return failed("$path is not a text file.")
+    }
+    let lines = text.lines()
+    let first = if offset == 0 { 1 } else { offset }
+    let most = if limit == 0 { 800 } else { limit }
+    let out = ""
+    let last = std.num.min(lines.len(), first - 1 + most)
+    let i = first - 1
+    while i < last && out.len() < MAX_OUTPUT {
+        out.push("${i + 1}\t${lines[i]}\n")
+        i += 1
+    }
+    if i < lines.len() { out.push("[${lines.len() - i} more lines. Continue with offset ${i + 1}.]") }
+    if lines.is_empty() { out.push("(empty file)") }
+    ToolResult { text: out, show: "${lines.len()} lines", status: .Ok }
+}
+
+fn list_files(path: str) -> ToolResult needs { std.sys.Fs } {
+    let found = std.sys.Fs.list(path) catch { std.sys.IoError { kind, .. } => return failed("Could not list $path: $kind") }
+    let names: Vec<str> = []
+    for e in found { names.push(if e.kind is .Dir { "${e.name}/" } else { e.name.clone() }) }
+    names.sort()
+    let text = std.text.join(names, "\n")
+    ToolResult { text: if text.is_empty() { "(empty folder)" } else { clip(text) }, show: "${names.len()} items", status: .Ok }
+}
+
+/// Removed and added lines, for cards and approval prompts.
+pub fn diff_text(old: str, new: str) -> str {
+    let out = ""
+    if !old.is_empty() { for l in old.lines() { out.push("- $l\n") } }
+    if !new.is_empty() { for l in new.lines() { out.push("+ $l\n") } }
+    out
+}
+
+fn write_file(path: str, content: str) -> ToolResult needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+        std.sys.Fs.write_atomic(path, content)?
+        ToolResult { text: "Wrote $path.", show: diff_text("", content), status: .Ok }
+    } catch { std.sys.IoError { kind, .. } => failed("Could not write $path: $kind") }
+}
+
+fn edit_file(path: str, old: str, new: str) -> ToolResult needs { std.sys.Fs } {
+    if old.is_empty() { return failed("old_text is empty. Use write_file to create a file.") }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => return failed("Could not read $path: $kind")
+        std.Malformed { .. } => return failed("$path is not a text file.")
+    }
+    let at = text.find(old) catch { NotFound {} => return failed("old_text was not found in $path. Read the file again and match it exactly.") }
+    if (try text.find_from(old, at + old.len())) is .Ok(_) { return failed("old_text appears more than once in $path. Include more surrounding lines.") }
+    let next = "${text[..at]}$new${text[(at + old.len())..]}"
+    std.sys.Fs.write_atomic(path, next) catch { std.sys.IoError { kind, .. } => return failed("Could not write $path: $kind") }
+    ToolResult { text: "Edited $path.", show: diff_text(old, new), status: .Ok }
+}

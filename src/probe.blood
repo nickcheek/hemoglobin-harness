@@ -1,0 +1,425 @@
+/// The page that checks a session: what went wrong in a turn, which steps mattered, how another
+/// model does with the same request, and how the user's models compare.
+namespace hemoglobin
+
+pub enum ProbeMsg {
+    Open(bool)
+    Turn(u64)
+    Step(u64)
+    /// Opens or closes a list of models to choose from.
+    Pick(Pick)
+    Use { account: u64, model: str }
+    Rate(str)
+    /// Stops the review of the turn on the page.
+    Cancel
+}
+
+@derive(Copy, Eq)
+pub enum Pick { None, Review, Replay }
+
+pub struct Probe {
+    pub open: bool = false
+    pub turn: u64 = 0
+    pub step: Option<u64> = .None
+    pub pick: Pick = .None
+    pub report: Report = Report {}
+    /// The same request on every model that has tried it.
+    pub tries: Vec<Score> = []
+    pub standings: Vec<Standing> = []
+}
+
+/// How one model has done over all its recorded turns.
+pub struct Standing {
+    pub account: str
+    pub model: str
+    pub turns: u64 = 0
+    pub done: u64 = 0
+    /// Turns the user stopped or a limit cut off say nothing about the model.
+    pub judged: u64 = 0
+    pub troubles: u64 = 0
+    pub times: Vec<u64> = []
+    pub cost: u64 = 0
+    pub met: u64 = 0
+    pub reviewed: u64 = 0
+    pub good: u64 = 0
+    pub bad: u64 = 0
+}
+
+pub fn standings(list: Vec<Score>) -> Vec<Standing> {
+    let out: Vec<Standing> = []
+    for x in list {
+        let at = out.len()
+        for i in 0..out.len() { if out[i].account == x.account && out[i].model == x.model { at = i } }
+        if at == out.len() { out.push(Standing { account: x.account.clone(), model: x.model.clone() }) }
+        out[at].turns += 1
+        if x.end == "ok" || x.end == "failed" { out[at].judged += 1 }
+        if x.end == "ok" { out[at].done += 1 }
+        if x.troubles > 0 { out[at].troubles += 1 }
+        out[at].times.push(x.took)
+        out[at].cost += x.cost
+        if !x.met.is_empty() { out[at].reviewed += 1 }
+        if x.met == "yes" { out[at].met += 1 }
+        if x.rating == "good" { out[at].good += 1 }
+        if x.rating == "bad" { out[at].bad += 1 }
+    }
+    for x in mut out { x.times.sort_by_key({ n => n }) }
+    out.sort_by_key({ x => 1_000_000 - std.num.min(x.turns, 1_000_000) })
+    out
+}
+
+/// Works the page out again after something changed.
+pub fn recheck(m: Machine, mut s: App) needs { std.sys.Fs } {
+    if !s.probe.open { return }
+    let .Some(t) = s.thread() else {
+        s.probe.open = false
+        return
+    }
+    let all = stretches(s.loaded[t])
+    if all.is_empty() {
+        s.probe.report = Report {}
+        s.probe.tries = []
+    } else {
+        s.probe.turn = std.num.min(s.probe.turn, all.len() - 1)
+        s.probe.report = report_of(s.loaded[t], s.probe.turn)
+    }
+    let list = load_scores(m)
+    s.probe.standings = standings(list)
+    s.probe.tries = []
+    if all.is_empty() || all[s.probe.turn].id.is_empty() { return }
+    let id = all[s.probe.turn].id.clone()
+    let root = id.clone()
+    if turn_of(s.loaded[t], id) is .Some(i) && !s.loaded[t].turns[i].of.is_empty() { root = s.loaded[t].turns[i].of.clone() }
+    list.retain({ x => x.turn == root || x.of == root })
+    list.sort_by_key({ x => std.text.parse_u64(x.turn) ?? 0 })
+    if list.len() > 1 { s.probe.tries = move list }
+}
+
+fn review_id(t: Thread, turn: str) -> str { "review ${t.id} $turn" }
+
+pub fn on_probe(h: Hub, mut s: App, move msg: ProbeMsg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, ui.desktop.CredentialHost } {
+    let .Some(t) = s.thread() else { return }
+    let all = stretches(s.loaded[t])
+    match move msg {
+        .Open(on) => {
+            s.probe = Probe { open: on, turn: if all.is_empty() { 0 } else { all.len() - 1 } }
+            if !on { return cmds.focus(composer_id()) }
+            s.note = ""
+            s.accounts_open = false
+            s.impact.open = false
+            s.shelf.open = false
+            s.page.open = false
+            s.look.open = false
+        }
+        .Turn(n) => {
+            s.probe.turn = n
+            s.probe.step = .None
+            s.probe.pick = .None
+        }
+        .Step(n) => {
+            s.probe.step = if s.probe.step is .Some(x) && x == n { .None } else { .Some(n) }
+            return
+        }
+        .Pick(p) => {
+            s.probe.pick = if s.probe.pick == p { .None } else { p }
+            return
+        }
+        .Use { account, model } => {
+            let what = s.probe.pick
+            s.probe.pick = .None
+            s.note = ""
+            let a = s.settings.accounts[account].id.clone()
+            let n = s.probe.turn
+            if what == .Review { ask_review(h, mut s, t, n, a, model) } else if what == .Replay { try_again(h, mut s, t, n, a, model) }
+            return
+        }
+        .Rate(r) => {
+            if s.probe.turn >= all.len() { return }
+            let id = all[s.probe.turn].id.clone()
+            let thread = s.loaded[t].id.clone()
+            with_turn(h.sys, mut s, thread, id, { mut x => x.rating = if x.rating == r { "" } else { r.clone() } })
+        }
+        .Cancel => {
+            if s.probe.turn >= all.len() { return }
+            if s.run_of(review_id(s.loaded[t], all[s.probe.turn].id)) is .Some(r) { h.stop(s.runs[r].id) }
+            return
+        }
+    }
+    recheck(h.sys, mut s)
+}
+
+fn spell(ms: u64) -> str {
+    let sec = ms / 1000
+    if sec < 1 { return "under 1 s" }
+    if sec < 60 { return "$sec s" }
+    if sec < 3600 { return "${sec / 60} min ${sec % 60} s" }
+    "${sec / 3600} h ${sec % 3600 / 60} min"
+}
+
+fn ending(end: str) -> str {
+    match end { "ok" => "Finished", "failed" => "Failed", "stopped" => "Stopped by you", "limit" => "Hit a usage limit", _ => "Running" }
+}
+
+fn met_words(met: str) -> str { match met { "yes" => "Request met", "partly" => "Partly met", "no" => "Not met", _ => "" } }
+
+fn kind_words(kind: str) -> str {
+    match kind { "assumption" => "Unchecked assumption", "unneeded_change" => "Change nobody asked for", "drift" => "Drifted from the request", "loop" => "Went round in circles", _ => "Mistake" }
+}
+
+fn account_name(s: App, id: str) -> str {
+    for a in s.settings.accounts { if a.id == id { return a.name.clone() } }
+    "Removed account"
+}
+
+pub fn probe_page(s: App, mut v: ui.View<Msg>) {
+    let k = ink()
+    let .Some(at) = s.thread() else { return }
+    let t = s.loaded[at].clone()
+    let all = stretches(t)
+    let wide = std.num.min(720.0, v.width() - SIDE - 56.0)
+    let page = v.style(ui.Style { pad: ui.Insets { left: (v.width() - SIDE - wide) / 2.0, top: 52.0, right: 0.0, bottom: 40.0 } })
+    let card = v.style(ui.Style { bg: .Some(k.raised), radius: 12.0, border_w: 1.0, border: .Some(k.line), pad: ui.Insets.xy(14.0, 10.0) })
+    v.scroll("probe", ui.Box { h: .Fill, style: page }) { mut v => v.col("in", ui.Box { w: .Fixed { pt: wide }, gap: 10.0 }) { mut v =>
+        v.row("top", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            write(mut v, "title", "Session check", 24.0, ui.FACE_SEMIBOLD, k.text)
+            v.space()
+            soft_button(mut v, "done", "Done", false, .Probe(.Open(false)))
+        }
+        if !s.note.is_empty() { write(mut v, "note", s.note, 13.0, ui.FACE_REGULAR, k.accent) }
+        if all.is_empty() { write(mut v, "none", "Nothing has been asked in this tab yet.", 14.0, ui.FACE_REGULAR, k.soft) } else {
+            let n = std.num.min(s.probe.turn, all.len() - 1)
+            let id = all[n].id.clone()
+            let turn = if turn_of(t, id) is .Some(i) { t.turns[i].clone() } else { Turn { id: "" } }
+            let running = !id.is_empty() && turn.end.is_empty() && s.busy(t.id)
+            v.row("which", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+                if n > 0 { icon_button(mut v, "back", "Earlier request", "chevron.left", 28.0, 11.0, k.soft, .None, 7.0, .Probe(.Turn(n - 1))) }
+                let font = ui.Font.sized(15.0, ui.FACE_MEDIUM)
+                v.col("words", ui.Box { w: .Fixed { pt: wide - 160.0 } }) { mut v => write(mut v, "ask", fit(mut v, first_line(t.rows[all[n].from].text), font, wide - 170.0), 15.0, ui.FACE_MEDIUM, k.text) }
+                v.space()
+                hug(mut v, "at", "${n + 1} of ${all.len()}", 12.5, k.faint)
+                if n + 1 < all.len() { icon_button(mut v, "next", "Later request", "chevron.right", 28.0, 11.0, k.soft, .None, 7.0, .Probe(.Turn(n + 1))) }
+            }
+            summary(s, mut v, turn, running)
+            findings(s, mut v, card)
+            review_part(s, mut v, t, turn, running, card)
+            steps_part(s, mut v, t, turn, wide)
+            if turn.known && !turn.changes.is_empty() {
+                heading(mut v, "changed-head", "Files changed", "Compared with the project just before this request. It includes anything else that changed them meanwhile.")
+                v.col("changed", ui.Box { style: card, gap: 4.0 }) { mut v =>
+                    for i in 0..std.num.min(turn.changes.len(), 60) {
+                        let c = turn.changes[i].clone()
+                        v.row("c$i", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                            v.col("name", ui.Box { w: .Fixed { pt: wide - 150.0 } }) { mut v => write(mut v, "t", fit(mut v, c.path, ui.Font.sized(13.0, ui.FACE_REGULAR), wide - 160.0), 13.0, ui.FACE_REGULAR, k.text) }
+                            v.space()
+                            hug(mut v, "n", "+${c.added} −${c.removed}", 12.0, k.faint)
+                        }
+                    }
+                    if turn.changes.len() > 60 { write(mut v, "more", "${turn.changes.len() - 60} more files are not shown.", 12.0, ui.FACE_REGULAR, k.faint) }
+                }
+            }
+            tries_part(s, mut v, t, turn, running, wide, card)
+        }
+        standings_part(s, mut v, wide, card)
+    } }
+}
+
+fn summary(s: App, mut v: ui.View<Msg>, turn: Turn, running: bool) {
+    let k = ink()
+    if turn.id.is_empty() { return write(mut v, "facts", "This request was made before Hemoglobin kept records, so its time, cost and changed files are not known.", 13.0, ui.FACE_REGULAR, k.faint) }
+    let bits: Vec<str> = [if running { "Running" } else if turn.end.is_empty() { "Did not finish" } else { ending(turn.end) }, turn.model.clone()]
+    if turn.took > 0 { bits.push(spell(turn.took)) }
+    if turn.input + turn.output > 0 { bits.push("${short_count(turn.input + turn.output)} tokens") }
+    if turn.cost > 0 { bits.push(money(turn.cost)) }
+    v.row("facts", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+        hug(mut v, "t", std.text.join(bits, " · "), 13.0, k.soft)
+        v.space()
+        if !running {
+            let (good, bad) = (turn.rating == "good", turn.rating == "bad")
+            icon_button(mut v, "good", "Good result", if good { "hand.thumbsup.fill" } else { "hand.thumbsup" }, 28.0, 12.5, if good { k.accent } else { k.soft }, .None, 7.0, .Probe(.Rate("good")))
+            icon_button(mut v, "bad", "Bad result", if bad { "hand.thumbsdown.fill" } else { "hand.thumbsdown" }, 28.0, 12.5, if bad { k.accent } else { k.soft }, .None, 7.0, .Probe(.Rate("bad")))
+        }
+    }
+}
+
+fn findings(s: App, mut v: ui.View<Msg>, card: ui.StyleId) {
+    let k = ink()
+    heading(mut v, "wrong", "What looks wrong", "Found by simple rules, for free. They can miss things, and cannot tell whether the work drifted from what you asked.")
+    let list = s.probe.report.findings.clone()
+    if list.is_empty() { return write(mut v, "fine", "Nothing stood out.", 13.5, ui.FACE_REGULAR, k.soft) }
+    v.col("findings", ui.Box { style: card, gap: 10.0 }) { mut v =>
+        for i in 0..list.len() { v.row("f$i", ui.Box { gap: 10.0 }) { mut v =>
+            symbol(mut v, "icon", if list[i].serious { "exclamationmark.triangle.fill" } else { "info.circle" }, 18.0, 12.5, if list[i].serious { k.accent } else { k.faint })
+            v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+                write(mut v, "title", list[i].title, 13.5, ui.FACE_MEDIUM, k.text)
+                write(mut v, "why", list[i].why, 12.5, ui.FACE_REGULAR, k.soft)
+            }
+        } }
+    }
+}
+
+fn review_part(s: App, mut v: ui.View<Msg>, t: Thread, turn: Turn, running: bool, card: ui.StyleId) {
+    let k = ink()
+    if turn.id.is_empty() || running { return }
+    heading(mut v, "review-head", "Second opinion", "Another model reads this request’s record and may read the project, but cannot change anything. The record is sent to that model’s provider.")
+    let r = turn.review
+    if !r.by.is_empty() { v.col("review", ui.Box { style: card, gap: 8.0 }) { mut v =>
+        write(mut v, "met", "${if r.met.is_empty() { "Reviewed" } else { met_words(r.met) }}, according to ${r.by}${if r.cost > 0 { " · ${money(r.cost)}" } else { "" }}", 13.5, ui.FACE_MEDIUM, if r.met == "yes" { k.text } else { k.accent })
+        if !r.summary.is_empty() { write(mut v, "sum", r.summary, 13.0, ui.FACE_REGULAR, k.soft) }
+        for i in 0..r.points.len() {
+            let p = r.points[i].clone()
+            let where = if p.steps.is_empty() { "" } else { " (${if p.steps.len() == 1 { "step" } else { "steps" }} ${listed(p.steps)})" }
+            v.col("p$i", ui.Box { gap: 1.0 }) { mut v =>
+                write(mut v, "kind", "${kind_words(p.kind)}$where", 13.0, ui.FACE_MEDIUM, k.text)
+                write(mut v, "what", p.what, 12.5, ui.FACE_REGULAR, k.soft)
+            }
+        }
+    } }
+    if s.run_of(review_id(t, turn.id)).is_some() {
+        v.row("checking", ui.Box { gap: 9.0, align: .Center }) { mut v =>
+            ui.kit.spinner(mut v, "spin", 13.0, k.accent)
+            hug(mut v, "word", "Reading the record", 13.0, k.soft)
+            soft_button(mut v, "stop", "Stop", true, .Probe(.Cancel))
+        }
+        return
+    }
+    v.row("ask", ui.Box {}) { mut v => soft_button(mut v, "go", if r.by.is_empty() { "Have a model check it" } else { "Check again" }, false, .Probe(.Pick(.Review))) }
+    if s.probe.pick == .Review { model_list(s, mut v, "review-models") }
+}
+
+/// Every model that can be used now.
+fn model_list(s: App, mut v: ui.View<Msg>, key: str) {
+    let k = ink()
+    let pop = v.style(ui.Style { bg: .Some(k.raised), radius: 12.0, border_w: 1.0, border: .Some(k.line), pad: ui.Insets.all(5.0) })
+    v.scroll(key, ui.Box { w: .Fixed { pt: 320.0 }, max_h: 300.0, style: pop }) { mut v =>
+        for a in 0..s.settings.accounts.len() {
+            let x = s.settings.accounts[a].clone()
+            if !s.ready(a) || x.models.is_empty() { continue }
+            let head = v.style(ui.Style { pad: ui.Insets { left: 9.0, top: 7.0, right: 9.0, bottom: 3.0 } })
+            v.row("h$a", ui.Box { style: head }) { mut v => write(mut v, "name", x.name, 11.5, ui.FACE_SEMIBOLD, k.faint) }
+            for n in 0..x.models.len() { menu_row(mut v, "m$a-$n", x.models[n], "", "", k.soft, false, .Probe(.Use { account: a, model: x.models[n].clone() })) }
+        }
+        menu_row(mut v, "more", "Set up another account", "", "plus.circle", k.soft, false, .Accounts(true))
+    }
+}
+
+fn steps_part(s: App, mut v: ui.View<Msg>, t: Thread, turn: Turn, wide: f32) {
+    let k = ink()
+    let list = s.probe.report.steps.clone()
+    if list.is_empty() { return }
+    let judged = !turn.review.steps.is_empty()
+    let helped: u64 = 0
+    for x in list { if x.worth is .Helped { helped += 1 } }
+    heading(mut v, "steps-head", "Which steps helped", "$helped of ${list.len()} clearly led to something or left a change in place. Hemoglobin looks for whether what a step found or did is used later, so “unclear” does not mean useless.${if judged { " The second opinion’s view is shown where it gave one." } else { "" }}")
+    let card = v.style(ui.Style { bg: .Some(k.raised), radius: 12.0, border_w: 1.0, border: .Some(k.line), pad: ui.Insets.xy(8.0, 4.0) })
+    v.col("steps", ui.Box { style: card }) { mut v =>
+        for n in 0..std.num.min(list.len(), 200) {
+            let x = list[n]
+            let r = t.rows[x.row].clone()
+            let (word, color, why) = match x.worth {
+                .Helped => (if x.does is .Change { "Kept" } else { "Helped" }, k.text, x.why.clone())
+                .Unclear => ("Unclear", k.faint, x.why.clone())
+                .Failed => ("Failed", k.accent, x.why.clone())
+                .Wasted => ("Wasted", k.accent, x.why.clone())
+            }
+            for note in turn.review.steps { if note.step == n + 1 && !(x.worth is .Failed) {
+                word = if note.useful { "Helped" } else { "No use" }
+                color = if note.useful { k.text } else { k.accent }
+                if !note.why.is_empty() { why = note.why.clone() }
+            } }
+            let open = s.probe.step is .Some(o) && o == n
+            let st = v.style(ui.Style { radius: 7.0, hover_bg: .Some(k.wash), pad: ui.Insets.xy(6.0, 0.0) })
+            v.row("s$n", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: 8.0, style: st }) { mut v =>
+                press(mut v, "Step ${n + 1}, $word. ${r.title}", .Probe(.Step(n)))
+                v.col("n", ui.Box { w: .Fixed { pt: 24.0 } }) { mut v =>
+                    v.decorative()
+                    write(mut v, "t", "${n + 1}", 12.0, ui.FACE_REGULAR, k.faint)
+                }
+                symbol(mut v, "icon", tool_symbol(r.name), 16.0, 11.5, k.soft)
+                v.col("what", ui.Box { w: .Fixed { pt: wide - 170.0 } }) { mut v =>
+                    v.decorative()
+                    write(mut v, "t", fit(mut v, first_line(command_of(r)), ui.Font.sized(13.0, ui.FACE_REGULAR), wide - 180.0), 13.0, ui.FACE_REGULAR, k.text)
+                }
+                v.space()
+                hug(mut v, "word", word, 12.5, color)
+                v.decorative()
+            }
+            if open {
+                let pad = v.style(ui.Style { pad: ui.Insets { left: 38.0, top: 0.0, right: 6.0, bottom: 8.0 } })
+                v.col("o$n", ui.Box { style: pad, gap: 6.0 }) { mut v =>
+                    if !why.is_empty() { write(mut v, "why", "$why.", 12.5, ui.FACE_REGULAR, k.soft) }
+                    let text = output(r)
+                    if !text.is_empty() { code(mut v, "body", "", clipped(text, 4000)) }
+                }
+            }
+        }
+        if list.len() > 200 { write(mut v, "more", "${list.len() - 200} later steps are not shown.", 12.0, ui.FACE_REGULAR, k.faint) }
+    }
+}
+
+fn tries_part(s: App, mut v: ui.View<Msg>, t: Thread, turn: Turn, running: bool, wide: f32, card: ui.StyleId) {
+    let k = ink()
+    if running { return }
+    let start = if turn.base.is_empty() { "Its files before this request were not saved, so the copy starts from the project as it is now." } else { "The copy starts from the project as it was before this request." }
+    heading(mut v, "tries-head", "Try it on another model", "Opens a tab that does the same request in a separate copy of the project, so your files stay as they are. $start")
+    if s.probe.tries.len() > 1 { v.col("tries", ui.Box { style: card, gap: 2.0 }) { mut v =>
+        six_cells(mut v, "head", ["Model", "Result", "Problems", "Files", "Time", "Cost"], wide, k.faint)
+        for i in 0..s.probe.tries.len() {
+            let x = s.probe.tries[i].clone()
+            let result = if x.met.is_empty() { ending(x.end) } else { met_words(x.met) }
+            let liked = match x.rating { "good" => ", good", "bad" => ", bad", _ => "" }
+            six_cells(mut v, "r$i", ["${x.model}${if x.of.is_empty() { " (first)" } else { "" }}", "$result$liked", "${x.troubles}", "${x.changed}", spell(x.took), if x.cost == 0 { "–" } else { money(x.cost) }], wide, if x.turn == turn.id { k.text } else { k.soft })
+        }
+    } }
+    let waiting = false
+    for w in s.wanted { if w.home == t.id { waiting = true } }
+    if waiting {
+        v.row("copying", ui.Box { gap: 9.0, align: .Center }) { mut v =>
+            ui.kit.spinner(mut v, "spin", 13.0, k.accent)
+            hug(mut v, "word", "Copying the project", 13.0, k.soft)
+        }
+        return
+    }
+    for x in s.loaded {
+        if !s.busy(x.id) || x.turns.is_empty() { continue }
+        let last = x.turns[x.turns.len() - 1].clone()
+        if last.of.is_empty() || (last.of != turn.id && last.of != turn.of) { continue }
+        v.row("run-${x.id}", ui.Box { gap: 9.0, align: .Center }) { mut v =>
+            ui.kit.spinner(mut v, "spin", 13.0, k.accent)
+            hug(mut v, "word", "${last.model} is working on it in its own tab", 13.0, k.soft)
+        }
+    }
+    v.row("try", ui.Box {}) { mut v => soft_button(mut v, "go", "Choose a model", false, .Probe(.Pick(.Replay))) }
+    if s.probe.pick == .Replay { model_list(s, mut v, "replay-models") }
+}
+
+/// One line of a table with a wide first column.
+fn six_cells(mut v: ui.View<Msg>, key: str, texts: [str; 6], wide: f32, color: ui.Color) {
+    let rest = (wide - 30.0) * 0.14
+    let first = wide - 30.0 - rest * 5.0
+    v.row(key, ui.Box { h: .Fixed { pt: 28.0 }, align: .Center }) { mut v =>
+        for i in 0..6 {
+            let w = if i == 0 { first } else { rest }
+            v.col("c$i", ui.Box { w: .Fixed { pt: w } }) { mut v => write(mut v, "t", fit(mut v, texts[i], ui.Font.sized(12.5, ui.FACE_REGULAR), w - 8.0), 12.5, ui.FACE_REGULAR, color) }
+        }
+    }
+}
+
+fn standings_part(s: App, mut v: ui.View<Msg>, wide: f32, card: ui.StyleId) {
+    let k = ink()
+    heading(mut v, "models-head", "How your models are doing", "From every request since Hemoglobin began keeping records. Models get different work, so the fairest comparison is the same request tried on each.")
+    if s.probe.standings.is_empty() { return write(mut v, "no-models", "Nothing recorded yet.", 13.0, ui.FACE_REGULAR, k.faint) }
+    v.col("models", ui.Box { style: card, gap: 2.0 }) { mut v =>
+        six_cells(mut v, "head", ["Model", "Finished", "Had problems", "Met request", "Usual time", "Your ratings"], wide, k.faint)
+        for i in 0..std.num.min(s.probe.standings.len(), 20) {
+            let x = s.probe.standings[i].clone()
+            six_cells(mut v, "r$i", [
+                "${if x.model.is_empty() { "Default" } else { x.model }} · ${account_name(s, x.account)}"
+                "${x.done} of ${x.judged}"
+                "${x.troubles} of ${x.turns}"
+                if x.reviewed == 0 { "–" } else { "${x.met} of ${x.reviewed}" }
+                spell(x.times[x.times.len() / 2])
+                if x.good + x.bad == 0 { "–" } else { "${x.good} good, ${x.bad} bad" }
+            ], wide, if x.turns < 5 { k.faint } else { k.text })
+        }
+    }
+    write(mut v, "few", "“Met request” counts only requests a second model reviewed. Models with fewer than 5 requests are dimmed, because that is too few to judge by.", 12.5, ui.FACE_REGULAR, k.faint)
+}

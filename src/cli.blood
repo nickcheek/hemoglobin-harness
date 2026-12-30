@@ -1,0 +1,73 @@
+/// `hemoglobin --turn …`: one turn without a window, for testing a backend from a terminal.
+namespace hemoglobin
+
+fn arg(i: u64) -> str needs { std.sys.Env } { std.sys.Env.arg(i - 1) ?? "" }
+
+/// Arguments: backend, base URL, model, mode, folder, `yes` or `no` for approvals, then prompts.
+/// The key, if any, comes from `HEMOGLOBIN_KEY`, and the project's rules, as JSON, from `HEMOGLOBIN_RULES`.
+pub fn cli_turn(h: Hub) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Fs } {
+    let .Some(backend) = Backend.parse(arg(2)) else {
+        std.sys.Stdio.eprintln("Unknown backend ${arg(2)}")
+        return 2
+    }
+    let account = Account { id: "cli", name: "cli", backend, base_url: arg(3) }
+    let say = if arg(7) == "yes" { Answer.Allow } else { Answer.Deny }
+    let wires: Vec<str> = []
+    let session = ""
+    let rev: u64 = 0
+    let at: u64 = 8
+    while std.sys.Env.arg(at - 1) is .Some(prompt) {
+        h.give(0, .Turn(Job {
+            run: at, account: account.clone(), key: std.sys.Env.var("HEMOGLOBIN_KEY") ?? "", model: arg(4), effort: "low"
+            mode: Mode.parse(arg(5)), cwd: arg(6), prompt, catch_up: "", wires: wires.clone(), session: session.clone(), rev
+            closed: is_gathered(h.sys, arg(6))
+            rules: std.json.decode<Rules>(std.sys.Env.var("HEMOGLOBIN_RULES") ?? "{}") ?? Rules {}
+        }))
+        let began = std.sys.Clock.now()
+        let done = false
+        let until: u64 = 0
+        while !done || std.sys.Clock.now() < until {
+            let events: Vec<Event> = []
+            h.take(mut events)
+            if events.is_empty() { std.sys.Clock.sleep(std.time.millis(1)) }
+            for e in move events {
+                let ms = (std.sys.Clock.now() - began) / 1_000_000
+                match e {
+                    .Sent { json, .. } => {
+                        wires.push(json.clone())
+                        std.sys.Stdio.eprintln("$ms sent ${json.len()} bytes")
+                    }
+                    .Session { id, .. } => { session = id.clone() }
+                    .Approval { run, id, title, detail, .. } => {
+                        std.sys.Stdio.eprintln("$ms approval $title | $detail")
+                        h.answer(run, id, say)
+                    }
+                    .Text { delta, .. } => std.sys.Stdio.eprintln("$ms text ${q(delta)}")
+                    .Thinking { delta, .. } => std.sys.Stdio.eprintln("$ms thinking ${q(delta)}")
+                    .ToolStart { name, title, .. } => std.sys.Stdio.eprintln("$ms start $name | $title")
+                    .ToolOutput { delta, .. } => std.sys.Stdio.eprintln("$ms output ${q(delta)}")
+                    .ToolEnd { output, status, .. } => std.sys.Stdio.eprintln("$ms end ${status.tag()} | ${q(output)}")
+                    .Spent { usage, .. } => std.sys.Stdio.eprintln("$ms usage in=${usage.input} cached=${usage.cached} out=${usage.output}")
+                    .Notice { text, .. } => std.sys.Stdio.eprintln("$ms notice $text")
+                    .Retry { text, .. } => std.sys.Stdio.eprintln("$ms retry $text")
+                    .Done { ok, limit, .. } => {
+                        std.sys.Stdio.eprintln("$ms done ok=$ok limit=$limit")
+                        done = true
+                        // Claude Code reports what fills its context just after the turn.
+                        until = if account.backend is .ClaudePlan { std.sys.Clock.now() + 4_000_000_000 } else { 0 }
+                    }
+                    .Told { text, .. } => std.sys.Stdio.eprintln("$ms told ${q(text)}")
+                    .Context { used, parts, .. } => {
+                        until = 0
+                        std.sys.Stdio.eprintln("$ms context $used")
+                        for p in parts { std.sys.Stdio.eprintln("$ms part ${p.name} ${p.tokens}") }
+                    }
+                    .Models { .. } | .SignIn { .. } | .Saved { .. } | .Compared { .. } | .Copied { .. } | .Gathered { .. } => {}
+                }
+            }
+        }
+        rev += 1
+        at += 1
+    }
+    0
+}

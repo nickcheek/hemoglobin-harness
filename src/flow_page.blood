@@ -1,0 +1,437 @@
+/// The page where the user reviews, edits and approves workflows, and the offers over the message box.
+namespace hemoglobin
+
+pub enum FlowMsg {
+    Open(bool)
+    Show(str)
+    /// Starts editing `name`, `when`, `new` or a step by its number. Empty stops.
+    Edit(str)
+    Type(ui.FieldChange)
+    Keep
+    DropStep(u64)
+    StepUp(u64)
+    Everywhere(bool)
+    Approve
+    Discard
+    /// Puts back the version before this one, for approval like any change.
+    Back
+    Delete
+    Undo
+    Write
+    /// Drafts from the last request in the tab.
+    FromLast
+    Improve
+    Use(str)
+    /// Answers an offer.
+    Accept
+    Later
+    Never
+}
+
+pub struct FlowShelf {
+    pub open: bool = false
+    pub shown: str = ""
+    pub edit: str = ""
+    pub field: ui.TextField = ui.TextField {}
+    pub gone: Option<Flow> = .None
+    /// The project of the open tab, or empty.
+    pub here: str = ""
+}
+
+fn shown_flow(s: App) -> Option<u64> {
+    for i in 0..s.flows.list.len() { if s.flows.list[i].id == s.shelf.shown { return .Some(i) } }
+    .None
+}
+
+/// The changes under way on a workflow, begun from its approved steps if there are none.
+fn revise(mut f: Flow) {
+    if f.offered.is_empty() {
+        f.offered = f.steps.clone()
+        f.by = ""
+        f.why = ""
+    }
+}
+
+/// Drops changes that end up changing nothing.
+fn settle(mut f: Flow) { if !f.steps.is_empty() && f.offered == f.steps { f.offered = [] } }
+
+/// Takes a workflow away so it can be brought back, and stops offers to write the same one again.
+pub fn put_away(mut s: App, i: u64) {
+    let f = s.flows.list[i].clone()
+    let _ = try s.flows.list.remove(i)
+    if !f.examples.is_empty() { s.flows.hushed.push(f.examples[0].clone()) }
+    s.shelf.gone = .Some(f)
+}
+
+fn offer_of(s: App) -> Option<u64> {
+    for i in 0..s.offers.len() { if s.offers[i].thread == s.current { return .Some(i) } }
+    .None
+}
+
+pub fn on_flow(h: Hub, mut s: App, move msg: FlowMsg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, ui.desktop.CredentialHost } {
+    let m = h.sys.clone()
+    s.note = ""
+    match move msg {
+        .Open(on) => {
+            let shown = s.shelf.shown.clone()
+            s.shelf = FlowShelf { open: on, shown }
+            if !on { return cmds.focus(composer_id()) }
+            if s.thread() is .Some(t) && s.loaded[t].cwd != s.loose { s.shelf.here = project_root(m, s.loaded[t].cwd) }
+            s.accounts_open = false
+            s.impact.open = false
+            s.page.open = false
+            s.look.open = false
+            s.probe.open = false
+            return
+        }
+        .Show(id) => {
+            s.shelf.shown = if s.shelf.shown == id { "" } else { id }
+            s.shelf.edit = ""
+            return
+        }
+        .Edit(slot) => {
+            s.shelf.edit = slot.clone()
+            let step: Option<u64> = try std.text.parse_u64(slot)
+            let text = ""
+            if shown_flow(s) is .Some(i) {
+                let f = s.flows.list[i].clone()
+                let steps = if f.offered.is_empty() { f.steps } else { f.offered }
+                if slot == "name" { text = f.name } else if slot == "when" { text = f.when } else if step is .Some(n) && n < steps.len() { text = steps[n].clone() }
+            }
+            s.shelf.field.set(text)
+            if !slot.is_empty() { cmds.focus(ui.key("root").child("main").child("body").child("flows").child("in").child("card").child("edit").child("text")) }
+            return
+        }
+        .Type(change) => {
+            let _ = s.shelf.field.apply_change(change)
+            return
+        }
+        .Keep => {
+            let .Some(i) = shown_flow(s) else { return }
+            let text = one_line(s.shelf.field.value)
+            if holds_secret(text) {
+                s.note = "That looks like it holds a password or key. Every model that uses the workflow would see it, so Hemoglobin does not save it."
+                return
+            }
+            let slot = s.shelf.edit.clone()
+            if text.is_empty() {
+                s.shelf.edit = ""
+                return
+            }
+            if slot == "name" { s.flows.list[i].name = s.flows.free_name(slug(text), s.flows.list[i].id) } else if slot == "when" { s.flows.list[i].when = text } else {
+                revise(mut s.flows.list[i])
+                let step: Option<u64> = try std.text.parse_u64(slot)
+                if slot == "new" {
+                    if s.flows.list[i].offered.len() < MOST_STEPS { s.flows.list[i].offered.push(text) }
+                } else if step is .Some(n) && n < s.flows.list[i].offered.len() { s.flows.list[i].offered[n] = text }
+                settle(mut s.flows.list[i])
+            }
+            s.shelf.field.set("")
+            // Steps are usually written several at a time.
+            if slot != "new" { s.shelf.edit = "" }
+        }
+        .DropStep(n) => {
+            let .Some(i) = shown_flow(s) else { return }
+            revise(mut s.flows.list[i])
+            if s.flows.list[i].offered.len() < 2 {
+                s.note = "A workflow needs at least one step. Use Delete to remove the workflow."
+                settle(mut s.flows.list[i])
+                return
+            }
+            if n < s.flows.list[i].offered.len() { let _ = try s.flows.list[i].offered.remove(n) }
+            settle(mut s.flows.list[i])
+            s.shelf.edit = ""
+        }
+        .StepUp(n) => {
+            let .Some(i) = shown_flow(s) else { return }
+            revise(mut s.flows.list[i])
+            if n > 0 && n < s.flows.list[i].offered.len() {
+                let step = s.flows.list[i].offered[n].clone()
+                s.flows.list[i].offered[n] = s.flows.list[i].offered[n - 1].clone()
+                s.flows.list[i].offered[n - 1] = step
+            }
+            settle(mut s.flows.list[i])
+            s.shelf.edit = ""
+        }
+        .Everywhere(on) => {
+            let .Some(i) = shown_flow(s) else { return }
+            if on { s.flows.list[i].root = "" } else if s.flows.list[i].root.is_empty() { s.flows.list[i].root = s.shelf.here.clone() }
+        }
+        .Approve => {
+            let .Some(i) = shown_flow(s) else { return }
+            let steps = s.flows.list[i].offered.clone()
+            if steps.is_empty() { return }
+            s.flows.list[i].adopt(steps, now_ms())
+            s.flows.list[i].offered = []
+            s.flows.list[i].why = ""
+            s.shelf.edit = ""
+            s.note = "Approved. Type /${s.flows.list[i].name} in a message to use it, with any model."
+        }
+        .Discard => {
+            let .Some(i) = shown_flow(s) else { return }
+            if s.flows.list[i].steps.is_empty() {
+                put_away(mut s, i)
+            } else { s.flows.list[i].offered = [] }
+            s.shelf.edit = ""
+        }
+        .Back => {
+            let .Some(i) = shown_flow(s) else { return }
+            let n = s.flows.list[i].past.len()
+            if n == 0 { return }
+            s.flows.list[i].offered = s.flows.list[i].past[n - 1].steps.clone()
+            s.flows.list[i].by = ""
+            s.flows.list[i].why = "These are the steps of version ${s.flows.list[i].past[n - 1].rev}."
+        }
+        .Delete => {
+            let .Some(i) = shown_flow(s) else { return }
+            put_away(mut s, i)
+        }
+        .Undo => {
+            let gone = s.shelf.gone.clone()
+            s.shelf.gone = .None
+            if gone is .Some(f) {
+                if s.flows.list.any({ x => x.id == f.id }) { return }
+                s.shelf.shown = f.id.clone()
+                s.flows.hushed.retain({ q => !f.examples.contains(q) })
+                s.flows.list.push(f.clone())
+            }
+        }
+        .Write => {
+            let id = "w${s.flows.next}"
+            s.flows.next += 1
+            let name = s.flows.free_name("my-workflow", id)
+            s.flows.list.push(Flow { id: id.clone(), name, root: s.shelf.here.clone() })
+            s.shelf.shown = id
+            cmds.send(.Flow(.Edit("name")))
+        }
+        .FromLast => {
+            let .Some(t) = s.thread() else { return }
+            let all = stretches(s.loaded[t])
+            if all.is_empty() || all[all.len() - 1].id.is_empty() || s.busy(s.current) {
+                s.note = "This tab has no finished request to learn from yet."
+                return
+            }
+            let last = all[all.len() - 1].clone()
+            let ask = Ask { turn: last.id, thread: s.current.clone(), root: s.shelf.here.clone(), text: clipped(s.loaded[t].rows[last.from].text, 400) }
+            return draft_flow(h, mut s, t, "", [ask], "")
+        }
+        .Improve => {
+            let (.Some(i), .Some(t)) = (shown_flow(s), s.thread()) else { return }
+            let f = s.flows.list[i].clone()
+            let ask = Ask { turn: f.turn, thread: f.thread, root: f.root, text: "" }
+            return draft_flow(h, mut s, t, f.id, [ask], "")
+        }
+        .Use(name) => {
+            s.shelf.open = false
+            // Words already typed become the details.
+            let had = s.field.value.clone()
+            s.field.set(if had.starts_with("/") || had.is_empty() { "/$name " } else { "/$name $had" })
+            return cmds.focus(composer_id())
+        }
+        .Accept => {
+            let (.Some(o), .Some(t)) = (offer_of(s), s.thread()) else { return }
+            let (flow, from, why) = (s.offers[o].flow.clone(), s.offers[o].from.clone(), s.offers[o].why.clone())
+            if s.drafts.is_empty() { let _ = try s.offers.remove(o) }
+            return draft_flow(h, mut s, t, flow, from, why)
+        }
+        .Later => {
+            s.offers.retain({ o => o.thread != s.current })
+            return
+        }
+        .Never => {
+            let .Some(o) = offer_of(s) else { return }
+            let from = s.offers[o].from.clone()
+            if !from.is_empty() { s.flows.hushed.push(from[from.len() - 1].text.clone()) }
+            let _ = try s.offers.remove(o)
+        }
+    }
+    save_flows(m, mut s)
+}
+
+/// How many workflows wait for the user's approval.
+pub fn App.to_review(s: App) -> u64 {
+    let n: u64 = 0
+    for f in s.flows.list { if !f.offered.is_empty() { n += 1 } }
+    n
+}
+
+fn flow_card(mut v: ui.View<Msg>) -> ui.StyleId {
+    let k = ink()
+    v.style(ui.Style { bg: .Some(k.raised), radius: 12.0, border_w: 1.0, border: .Some(k.line), pad: ui.Insets.xy(16.0, 12.0) })
+}
+
+pub fn flow_page(s: App, mut v: ui.View<Msg>) {
+    let k = ink()
+    let wide = std.num.min(700.0, v.width() - SIDE - 56.0)
+    let page = v.style(ui.Style { pad: ui.Insets { left: (v.width() - SIDE - wide) / 2.0, top: 52.0, right: 0.0, bottom: 40.0 } })
+    v.scroll("flows", ui.Box { h: .Fill, style: page }) { mut v => v.col("in", ui.Box { w: .Fixed { pt: wide }, gap: 10.0 }) { mut v =>
+        v.row("top", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            write(mut v, "title", "Workflows", 24.0, ui.FACE_SEMIBOLD, k.text)
+            v.space()
+            soft_button(mut v, "done", "Done", false, .Flow(.Open(false)))
+        }
+        write(mut v, "about", "Your own steps for a task, for any model to follow. Type a slash and the name in a message, then anything particular to this time. When you ask for the same kind of thing three times, Hemoglobin offers to write one. Nothing is used until you approve it.", 13.5, ui.FACE_REGULAR, k.soft)
+        v.row("tools", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            soft_button(mut v, "last", "Make one from this tab’s last request", false, .Flow(.FromLast))
+            soft_button(mut v, "write", "Write one yourself", false, .Flow(.Write))
+        }
+        if s.thread() is .Some(t) { write(mut v, "who", "Drafts are written by the tab’s model, ${s.loaded[t].model}, which is sent the requests they come from.", 12.5, ui.FACE_REGULAR, k.faint) }
+        if !s.drafts.is_empty() {
+            v.row("writing", ui.Box { gap: 9.0, align: .Center }) { mut v =>
+                ui.kit.spinner(mut v, "spin", 13.0, k.accent)
+                hug(mut v, "word", "Writing a workflow", 13.0, k.soft)
+            }
+        }
+        if !s.note.is_empty() { write(mut v, "note", s.note, 13.0, ui.FACE_REGULAR, k.accent) }
+        if s.shelf.gone is .Some(f) {
+            v.row("undo", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                hug(mut v, "text", "/${f.name} was deleted.", 13.0, k.soft)
+                soft_button(mut v, "go", "Undo", true, .Flow(.Undo))
+            }
+        }
+        for pass in 0..2 {
+            let mine: Vec<u64> = []
+            for i in 0..s.flows.list.len() { if (pass == 0) == (!s.flows.list[i].offered.is_empty() || s.flows.list[i].steps.is_empty()) { mine.push(i) } }
+            if mine.is_empty() { continue }
+            heading(mut v, "head$pass", if pass == 0 { "Waiting for your approval" } else { "Approved" }, "")
+            for i in mine { flow_line(s, mut v, s.flows.list[i], wide) }
+        }
+        if s.flows.list.is_empty() { write(mut v, "none", "You have no workflows yet.", 13.5, ui.FACE_REGULAR, k.faint) }
+    } }
+}
+
+fn flow_line(s: App, mut v: ui.View<Msg>, f: Flow, wide: f32) {
+    let k = ink()
+    let open = s.shelf.shown == f.id
+    let where = if f.root.is_empty() { "Everywhere" } else { s.folder_name(f.root) }
+    let st = v.style(ui.Style { radius: 9.0, hover_bg: .Some(k.wash), bg: if open { .Some(k.wash) } else { .None }, pad: ui.Insets.xy(10.0, 0.0) })
+    v.row("l${f.id}", ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, gap: 10.0, style: st }) { mut v =>
+        press(mut v, "/${f.name}. $where", .Flow(.Show(f.id.clone())))
+        symbol(mut v, "fold", if open { "chevron.down" } else { "chevron.right" }, 12.0, 9.0, k.faint)
+        hug(mut v, "name", "/${f.name}", 14.0, k.text)
+        v.decorative()
+        let used = if f.uses == 0 { "" } else { " · used ${plural(f.uses, "time")}${if f.rough > 0 { ", ${f.rough} with problems" } else { "" }}" }
+        v.space()
+        hug(mut v, "where", "$where$used", 12.5, k.faint)
+        v.decorative()
+    }
+    if open { flow_detail(s, mut v, f, wide) }
+}
+
+fn flow_editor(s: App, mut v: ui.View<Msg>, hint: str) {
+    let k = ink()
+    v.row("edit", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        let id = v.scope_id().child("text")
+        let st = v.style(ui.Style {
+            pad: ui.Insets.xy(10.0, 6.0), radius: 7.0, focus_for: id, bg: .Some(k.bg), border_w: 1.0, border: .Some(k.line)
+            color: .Some(if s.shelf.field.value.is_empty() { k.faint } else { k.text })
+        })
+        v.text_field("text", hint, s.shelf.field, ui.FieldSpec { style: st }, { move c => Msg.Flow(.Type(c)) })
+        v.on_key(.Enter, ui.Mods {}, .Flow(.Keep))
+        soft_button(mut v, "keep", "Save", false, .Flow(.Keep))
+        soft_button(mut v, "stop", "Cancel", true, .Flow(.Edit("")))
+    }
+}
+
+fn flow_detail(s: App, mut v: ui.View<Msg>, f: Flow, wide: f32) {
+    let k = ink()
+    let pending = !f.offered.is_empty()
+    let steps = if pending { f.offered.clone() } else { f.steps.clone() }
+    let slot = s.shelf.edit.clone()
+    v.col("card", ui.Box { style: flow_card(mut v), gap: 8.0 }) { mut v =>
+        if slot == "name" { flow_editor(s, mut v, "Name, such as release-notes") } else {
+            v.row("name", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+                hug(mut v, "t", "/${f.name}", 15.0, k.text)
+                icon_button(mut v, "edit", "Rename", "pencil", 26.0, 11.0, k.soft, .None, 7.0, .Flow(.Edit("name")))
+                v.space()
+                if !f.root.is_empty() || !s.shelf.here.is_empty() {
+                    segment(mut v, "here", if f.root.is_empty() { s.folder_name(s.shelf.here) } else { s.folder_name(f.root) }, !f.root.is_empty(), k.text, .Flow(.Everywhere(false)))
+                    segment(mut v, "all", "Everywhere", f.root.is_empty(), k.text, .Flow(.Everywhere(true)))
+                }
+            }
+        }
+        if slot == "when" { flow_editor(s, mut v, "When to use it") } else {
+            v.row("when", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+                v.col("w", ui.Box { w: .Fixed { pt: wide - 70.0 } }) { mut v => write(mut v, "t", if f.when.is_empty() { "Say when to use it" } else { f.when }, 13.0, ui.FACE_REGULAR, if f.when.is_empty() { k.faint } else { k.soft }) }
+                icon_button(mut v, "edit", "Edit when to use it", "pencil", 26.0, 11.0, k.soft, .None, 7.0, .Flow(.Edit("when")))
+            }
+        }
+        if pending {
+            let who = if f.by.is_empty() { "Your changes" } else { "Written by ${f.by}" }
+            write(mut v, "why", "$who. ${f.why}", 12.5, ui.FACE_REGULAR, k.accent)
+        }
+        rule(mut v, "rule")
+        for n in 0..steps.len() {
+            if slot == "$n" {
+                flow_editor(s, mut v, "Step ${n + 1}")
+                continue
+            }
+            let fresh = pending && !f.steps.is_empty() && !f.steps.contains(steps[n])
+            v.row("s$n", ui.Box { gap: 8.0 }) { mut v =>
+                v.col("n", ui.Box { w: .Fixed { pt: 20.0 } }) { mut v => write(mut v, "t", "${n + 1}", 13.0, ui.FACE_REGULAR, k.faint) }
+                v.col("words", ui.Box { w: .Fixed { pt: wide - 176.0 } }) { mut v =>
+                    write(mut v, "t", steps[n], 13.5, ui.FACE_REGULAR, k.text)
+                    if fresh { write(mut v, "new", "New or changed", 11.5, ui.FACE_MEDIUM, k.good) }
+                }
+                v.space()
+                if n > 0 { icon_button(mut v, "up", "Move step ${n + 1} up", "arrow.up", 26.0, 10.5, k.soft, .None, 7.0, .Flow(.StepUp(n))) }
+                icon_button(mut v, "edit", "Edit step ${n + 1}", "pencil", 26.0, 11.0, k.soft, .None, 7.0, .Flow(.Edit("$n")))
+                icon_button(mut v, "drop", "Remove step ${n + 1}", "trash", 26.0, 11.0, k.soft, .None, 7.0, .Flow(.DropStep(n)))
+            }
+        }
+        if slot == "new" { flow_editor(s, mut v, "What to do in this step") } else { v.row("add", ui.Box {}) { mut v => soft_button(mut v, "go", "Add a step", true, .Flow(.Edit("new"))) } }
+        if pending { for n in 0..f.steps.len() { if !steps.contains(f.steps[n]) {
+            v.col("gone$n", ui.Box { gap: 1.0 }) { mut v =>
+                write(mut v, "label", "Removed or changed", 11.5, ui.FACE_MEDIUM, k.bad)
+                write(mut v, "t", f.steps[n], 13.0, ui.FACE_REGULAR, k.faint)
+            }
+        } } }
+        rule(mut v, "rule2")
+        v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            if pending {
+                main_button(mut v, "approve", if f.steps.is_empty() { "Approve" } else { "Approve changes" }, .Flow(.Approve))
+                soft_button(mut v, "discard", "Discard", false, .Flow(.Discard))
+            } else if !f.steps.is_empty() {
+                if s.thread() is .Some(t) && f.fits(s.flow_folder(s.loaded[t])) { main_button(mut v, "use", "Use it", .Flow(.Use(f.name.clone()))) }
+                if !f.turn.is_empty() && s.thread().is_some() { soft_button(mut v, "improve", "Improve from its last run", false, .Flow(.Improve)) }
+                if !f.past.is_empty() { soft_button(mut v, "back", "Go back a version", true, .Flow(.Back)) }
+            }
+            v.space()
+            if !pending || !f.steps.is_empty() { soft_button(mut v, "delete", "Delete", true, .Flow(.Delete)) }
+        }
+        if f.rev > 0 { write(mut v, "rev", "Version ${f.rev}", 12.0, ui.FACE_REGULAR, k.faint) }
+    }
+}
+
+/// An offer to make or improve a workflow, over the message box.
+pub fn flow_offer(s: App, mut v: ui.View<Msg>, t: Thread) {
+    let k = ink()
+    let .Some(i) = offer_of(s) else { return }
+    if s.busy(t.id) { return }
+    let o = s.offers[i].flow.is_empty()
+    v.col("offer", ui.Box { style: flow_card(mut v), gap: 8.0 }) { mut v =>
+        write(mut v, "title", if o { "You have asked for this kind of thing ${s.offers[i].times} times" } else { "${s.offers[i].why} Improve the workflow?" }, 13.5, ui.FACE_MEDIUM, k.text)
+        write(mut v, "note", "${t.model} can read ${if o { "the last few of those requests and write a workflow from them" } else { "what happened and suggest a change" }}. You review it before anything is saved for use.", 12.5, ui.FACE_REGULAR, k.soft)
+        v.row("go", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            main_button(mut v, "yes", if o { "Write a workflow" } else { "Suggest a change" }, .Flow(.Accept))
+            soft_button(mut v, "later", "Not now", false, .Flow(.Later))
+            if o { soft_button(mut v, "never", "Don’t ask about this", true, .Flow(.Never)) }
+        }
+    }
+}
+
+/// Workflows that go with what is being typed.
+pub fn flow_chips(s: App, mut v: ui.View<Msg>, t: Thread) {
+    let text = s.field.value.clone()
+    if s.busy(t.id) || !s.above.is_empty() || text.len() < 1 || s.flows.list.is_empty() { return }
+    let cwd = s.flow_folder(t)
+    let picks: Vec<u64> = []
+    if text.starts_with("/") {
+        if text.contains(" ") { return }
+        for i in 0..s.flows.list.len() { if !s.flows.list[i].steps.is_empty() && s.flows.list[i].fits(cwd) && s.flows.list[i].name.starts_with(text[1..]) && picks.len() < 5 { picks.push(i) } }
+    } else if s.suited(text, cwd) is .Some(i) { picks.push(i) }
+    if picks.is_empty() { return }
+    v.row("flow-chips", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        for i in picks { soft_button(mut v, s.flows.list[i].id, if text.starts_with("/") { "/${s.flows.list[i].name}" } else { "Use /${s.flows.list[i].name}" }, false, .Flow(.Use(s.flows.list[i].name.clone()))) }
+    }
+}

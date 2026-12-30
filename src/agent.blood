@@ -1,0 +1,312 @@
+/// The agent loop for API accounts: ask the model, run its tools, repeat until it is done.
+namespace hemoglobin
+
+const MAX_STEPS: u64 = 200
+const MAX_RETRIES: u64 = 5
+const SILENCE_LIMIT_NS: u64 = 600_000_000_000
+
+/// How one attempt at a request ended.
+priv enum Attempt {
+    Done
+    Stopped
+    /// Worth trying again after this many milliseconds.
+    Again { wait_ms: u64, why: str }
+    Failed { why: str, limit: bool, status: u16 }
+}
+
+fn is_local(url: str) -> bool {
+    for host in ["http://127.0.0.1:", "http://localhost:"] { if url.starts_with(host) {
+        // Only a port may follow: `http://localhost:x@elsewhere` is a different computer.
+        let rest = url[host.len()..].clone()
+        let port = rest[..std.text.find(rest, "/") ?? rest.len()].clone()
+        return !port.is_empty() && port.len() < 6 && std.bytes.of_str(port).all({ c => c >= '0' && c <= '9' })
+    } }
+    false
+}
+
+fn build_request(job: Job, body: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let base = job.account.base_url
+    let url = "$base${endpoint(job.account.backend)}"
+    let limits = http.ClientTimeout { headers_ms: 300_000, total_ms: 0, idle_ms: 200, ..http.ClientTimeout.streaming() }
+    let r = http.ClientRequest.post(url).with_json_body(body).with_timeout(limits)
+    if job.account.backend is .Anthropic {
+        r = r.with_header("x-api-key", job.key)?
+        r = r.with_header("anthropic-version", "2026-10-21")?
+        return r.with_header("anthropic-beta", anthropic_betas(job.model))?
+    }
+    if job.key.is_empty() { r } else { r.with_bearer(job.key)? }
+}
+
+/// Whether an error means the account has run out, so another account is the way forward.
+fn is_limit(status: u16, kind: str, message: str) -> bool {
+    status == 402 || kind == "insufficient_quota" || kind == "billing_error" || message.contains("credit balance")
+}
+
+fn judge(status: u16, body: str, retry_after: str) -> Attempt {
+    let v = jparse(body)
+    let e = jget(v, "error")
+    let message = jstr(e, "message")
+    if message.is_empty() { message = e.as_str() ?? "" }
+    if message.is_empty() { message = body[..body.floor_char_boundary(300)].clone() }
+    let kind = jstr(e, "type")
+    if jstr(e, "code") == "insufficient_quota" { kind = "insufficient_quota" }
+    if is_limit(status, kind, message) { return .Failed { why: message, limit: true, status } }
+    if status == 408 || status == 409 || status == 429 || status >= 500 {
+        let secs = std.text.parse_u64(retry_after) ?? 0
+        return .Again { wait_ms: secs * 1000, why: "$message ($status)" }
+    }
+    if status == 401 { message = "The key was not accepted. Check it in Accounts. ($message)" }
+    .Failed { why: message, limit: false, status }
+}
+
+/// Sends one request and streams the reply into `r`, showing text as it arrives.
+fn attempt(h: Hub, job: Job, body: str, mut r: Reply) -> Attempt
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
+{
+    let local = is_local(job.account.base_url)
+    try {
+        let req = build_request(job, body)?
+        let s = http.HttpStream.open(req, http.StreamConfig { allow_http: local, allow_private_ips: local })?
+        defer http.HttpStream.close(move s)
+        if !s.is_ok() {
+            let text = ""
+            let since = std.sys.Clock.now()
+            while std.sys.Clock.now() - since < 10_000_000_000 {
+                let chunk = s.next_chunk() catch {
+                    http.ClientError.Request { kind: .Timeout { phase: .Idle }, .. } => continue
+                    _ => break
+                }
+                let .Some(c) = chunk else { break }
+                text.push(std.text.from_utf8_lossy(c))
+            }
+            return judge(s.status(), text, s.header("retry-after") ?? "")
+        }
+        let parser = http.SseParser.new()
+        let heard = std.sys.Clock.now()
+        loop {
+            if h.stopped(job.run) { return .Stopped }
+            let next = s.next_sse(mut parser) catch {
+                http.ClientError.Request { kind: .Timeout { phase: .Idle }, .. } => {
+                    if std.sys.Clock.now() - heard > SILENCE_LIMIT_NS { return .Again { wait_ms: 0, why: "The provider went quiet." } }
+                    continue
+                }
+                e => return .Again { wait_ms: 0, why: explain(e) }
+            }
+            let .Some(ev) = next else { break }
+            heard = std.sys.Clock.now()
+            if read_event(job.account.backend, mut r, ev.data) is .Some(live) { show(h, job.run, live) }
+            if !r.error.is_empty() {
+                let busy = r.error_type == "overloaded_error" || r.error_type == "api_error" || r.error_type == "rate_limit_error" || r.error_type == "server_error" || r.error_type == "rate_limit_exceeded"
+                if busy { return .Again { wait_ms: 0, why: r.error.clone() } }
+                return .Failed { why: r.error.clone(), limit: is_limit(0, r.error_type, r.error), status: 0 }
+            }
+            if r.finished { return .Done }
+        }
+        if job.account.backend is .Chat && !r.stop.is_empty() {
+            finish_chat(mut r)
+            return .Done
+        }
+        .Again { wait_ms: 0, why: "The reply ended early." }
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => .Failed { why: "The key contains characters that cannot be sent.", limit: false, status: 0 }
+        http.ClientError.Request { kind: .InvalidUrl { detail }, .. } => .Failed { why: "The address is not valid: $detail", limit: false, status: 0 }
+        http.ClientError.Request { kind: .Insecure, .. } => .Failed { why: "Hemoglobin only sends keys over https.", limit: false, status: 0 }
+        e => .Again { wait_ms: 0, why: explain(e) }
+    }
+}
+
+/// A network failure in plain words.
+fn explain(e: http.ClientError) -> str {
+    match e {
+        .Response { status, .. } => "The provider sent an unreadable reply ($status)."
+        .Request { kind, .. } => match kind {
+            .Dns { host, .. } => "Could not find $host. Check the internet connection."
+            .Connect { .. } => "Could not connect. Check the internet connection."
+            .Timeout { .. } => "The provider took too long to answer."
+            .Tls { detail, .. } => "The secure connection failed: $detail"
+            .Insecure => "Hemoglobin only sends keys over https."
+            .InvalidUrl { detail } => "The address is not valid: $detail"
+            _ => "The connection failed: $kind"
+        }
+    }
+}
+
+fn show(h: Hub, run: u64, move live: Live) needs { std.sys.Net } {
+    match move live {
+        .Text(delta) => h.emit(.Text { run, delta })
+        .Thinking(delta) => h.emit(.Thinking { run, delta })
+        .Hosted { id, name, title, done } => {
+            if !name.is_empty() { h.emit(.ToolStart { run, id: id.clone(), name, title, input: "" }) }
+            if done { h.emit(.ToolEnd { run, id, output: "", status: .Ok, read: "" }) }
+        }
+    }
+}
+
+/// Waits in short naps so Stop still works. Returns false if the turn was stopped.
+fn nap(h: Hub, run: u64, ms: u64) -> bool needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    while std.sys.Clock.now() < until {
+        if h.stopped(run) { return false }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    !h.stopped(run)
+}
+
+/// What the model should know about this turn, placed ahead of the user's words.
+pub fn preamble(m: Machine, job: Job, first: bool) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let out = "<context>\nTime: ${std.time.format_rfc3339(std.sys.Clock.wall())}\nPermission mode: ${job.mode.name()}\n"
+    if job.mode is .Full && job.account.backend.is_plan() {
+        out.push("You may work in any app on this Mac. See the screen with `screencapture -x -m FILE.jpg`, shrink it with `sips --resampleWidth 1500` and read the file; open apps, click and type with `osascript` and System Events, scaling picture positions back to screen points. Before sending, buying, posting or deleting anything for the user, ask them first.\n")
+    }
+    if first {
+        out.push(if job.cwd == m.loose() {
+            "Folder: none chosen, so this is not about a project. ${job.cwd} is your work area for temporary files. Save a file the user wants to keep where they ask, or in their Downloads folder, and tell them the full path.\n"
+        } else { "Folder: ${job.cwd}\n" })
+        out.push(project_notes(m, job.cwd, job.muted))
+    }
+    if !job.memory.is_empty() { out.push("\n${job.memory}\n") }
+    out.push(job.pins)
+    if !job.catch_up.is_empty() {
+        out.push(part(RETOLD, "What has happened in this conversation that you have not seen:\n${job.catch_up}"))
+    }
+    out.push("\n</context>\n\n")
+    out
+}
+
+/// Runs a whole turn on an API account, reporting as it goes.
+pub fn run_api_turn(h: Hub, job: Job)
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs, std.sys.Process }
+{
+    let run = job.run
+    let b = job.account.backend
+    let history = job.wires.clone()
+    let ask = wire_user(b, "${preamble(h.sys, job, job.wires.is_empty())}${job.prompt}")
+    h.emit(.Sent { run, json: ask.clone() })
+    history.push(ask)
+    let container = ""
+    let with_tools = true
+    let failures: Map<str, u64> = Map.new()
+    let pauses: u64 = 0
+
+    for step in 0..MAX_STEPS {
+        let r = Reply {}
+        let tries: u64 = 0
+        loop {
+            r = Reply {}
+            let body = request_body(b, job.model, job.effort, history, container, with_tools, job.rules.outside != "deny" && !job.closed)
+            match attempt(h, job, body, mut r) {
+                .Done => break
+                .Stopped => return h.emit(.Done { run, ok: true, limit: false })
+                .Again { wait_ms, why } => {
+                    tries += 1
+                    if tries > MAX_RETRIES || wait_ms > 120_000 {
+                        h.emit(.Notice { run, text: why, error: true })
+                        return h.emit(.Done { run, ok: false, limit: wait_ms > 120_000 })
+                    }
+                    let backoff = 500 * (1 << tries)
+                    h.emit(.Retry { run, text: "$why Trying again ($tries of $MAX_RETRIES)." })
+                    if !nap(h, run, std.num.max(wait_ms, backoff)) { return h.emit(.Done { run, ok: true, limit: false }) }
+                }
+                .Failed { why, limit, status } => {
+                    if b is .Chat && with_tools && status == 400 && why.lower().contains("tool") {
+                        with_tools = false
+                        h.emit(.Notice { run, text: "This model does not support tools, so it can only chat here.", error: false })
+                        continue
+                    }
+                    h.emit(.Notice { run, text: why, error: true })
+                    return h.emit(.Done { run, ok: false, limit })
+                }
+            }
+        }
+        h.emit(.Spent { run, usage: r.usage })
+        if !r.container.is_empty() { container = r.container.clone() }
+
+        if r.stop == "refusal" || r.stop == "schema_enforcement_failed" {
+            h.emit(.Notice { run, text: "The model stopped without finishing this reply (${r.stop}). Try rewording, or use another model.", error: true })
+            return h.emit(.Done { run, ok: false, limit: false })
+        }
+
+        // Run every tool before recording the reply, so a saved history never holds a call
+        // without its result.
+        let results: Vec<(str, ToolResult)> = []
+        let cut_off = b is .Anthropic && r.stop != "tool_use"
+        for c in r.calls {
+            let input = jparse(c.input)
+            h.emit(.ToolStart { run, id: c.id.clone(), name: c.name.clone(), title: tool_title(c.name, input), input: c.input.clone() })
+            let problem = if cut_off { "The reply was cut off before this call was complete." } else { input_problem(c.name, input) }
+            let result = if problem.is_empty() { run_tool(h, job, c.id, c.name, input) } else {
+                ToolResult { text: problem.clone(), show: problem.clone(), status: .Failed }
+            }
+            let read = if tool_is_read_only(c.name) && result.show != result.text { result.text[..result.text.floor_char_boundary(TOOL_RETOLD)].clone() } else { "" }
+            h.emit(.ToolEnd { run, id: c.id.clone(), output: result.show.clone(), status: result.status, read })
+            if result.status is .Failed {
+                let same = "${c.name}\n${c.input}\n${result.text}"
+                let times = (failures.get(same) ?? 0) + 1
+                failures.insert(same, times)
+                if times >= 3 { result.text.push("\n[Hemoglobin: this exact call has now failed $times times with the same result. Running it again will not help. Change something first, or tell the user what is in the way.]") }
+            }
+            results.push((c.id.clone(), move result))
+        }
+        for w in r.wires {
+            h.emit(.Sent { run, json: w.clone() })
+            history.push(w.clone())
+        }
+        let stopped = h.stopped(run)
+        let notes = if stopped { [] } else { h.take_steer(run) }
+        for w in wire_results(b, results, notes) {
+            h.emit(.Sent { run, json: w.clone() })
+            history.push(w.clone())
+        }
+        if stopped { return h.emit(.Done { run, ok: true, limit: false }) }
+        if r.stop == "pause_turn" && pauses < 5 {
+            pauses += 1
+            continue
+        }
+        if results.is_empty() && notes.is_empty() {
+            if r.stop == "max_tokens" || r.stop == "max_output_tokens" || r.stop == "length" {
+                h.emit(.Notice { run, text: "The reply reached its length limit. Say “continue” to go on.", error: false })
+            }
+            return h.emit(.Done { run, ok: true, limit: false })
+        }
+    }
+    h.emit(.Notice { run, text: "Paused after $MAX_STEPS steps. Say “continue” to go on.", error: false })
+    h.emit(.Done { run, ok: true, limit: false })
+}
+
+/// Asks an API account which models it offers.
+pub fn list_api_models(h: Hub, a: Account, key: str)
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
+{
+    let path = if a.backend is .Anthropic { "/v1/models?limit=100" } else { "/models" }
+    let local = is_local(a.base_url)
+    try {
+        let r = http.ClientRequest.get("${a.base_url}$path").with_timeout(http.ClientTimeout {})
+        r = if a.backend is .Anthropic {
+            r.with_header("x-api-key", key)?.with_header("anthropic-version", "2026-10-21")?
+        } else if key.is_empty() { r } else { r.with_bearer(key)? }
+        let s = http.HttpStream.open(r, http.StreamConfig { allow_http: local, allow_private_ips: local })?
+        defer http.HttpStream.close(move s)
+        let text = s.read_all_text()?
+        if !s.is_ok() {
+            let why = match judge(s.status(), text, "") { .Failed { why, .. } => why, .Again { why, .. } => why, _ => "" }
+            return h.emit(.SignIn { account: a.id.clone(), signed_in: false, detail: why })
+        }
+        let list = jget(jparse(text), "data")
+        let ids: Vec<str> = []
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(m) && !jstr(m, "id").is_empty() { ids.push(jstr(m, "id")) }
+        }
+        h.emit(.SignIn { account: a.id.clone(), signed_in: true, detail: "Key accepted" })
+        h.emit(.Models { account: a.id.clone(), ids })
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => {
+            h.emit(.SignIn { account: a.id.clone(), signed_in: false, detail: "Add a key first." })
+        }
+        http.ClientError.Request { method, url, kind } => {
+            h.emit(.SignIn { account: a.id.clone(), signed_in: false, detail: explain(.Request { method, url: url.clone(), kind: kind.clone() }) })
+        }
+        http.ClientError.Response { status, .. } => {
+            h.emit(.SignIn { account: a.id.clone(), signed_in: false, detail: "The provider sent an unreadable reply ($status)." })
+        }
+    }
+}

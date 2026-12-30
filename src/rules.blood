@@ -1,0 +1,226 @@
+/// What agents may do in each project, decided here before anything runs. The rules hold for every
+/// model. A rule that says no is final: no mode, approval or wording gets past it.
+namespace hemoglobin
+
+@derive(Copy, Eq)
+pub enum Verdict { Allow, Ask, Deny }
+
+/// One command the user has a rule for. `say` is allow, ask or deny.
+@derive(std.Json)
+pub struct CommandRule { pub what: str, pub say: str }
+
+/// The rules of one project. An empty word leaves the choice to the thread's mode.
+@derive(std.Json)
+pub struct Rules {
+    pub root: str = ""
+    pub rev: u64 = 0
+    pub edit: str = ""
+    pub run: str = ""
+    pub outside: str = ""
+    pub apps: str = ""
+    pub commands: Vec<CommandRule> = []
+}
+
+pub const RULE_NAMES: [str; 4] = ["Change files", "Run commands", "Go outside the sandbox", "Use Mac apps and the screen"]
+pub const RULE_NOTES: [str; 4] = [
+    "Create, edit and delete files in the project", "In the sandbox: this project only, no network",
+    "Commands that need the network, servers or other folders", "AppleScript, clicking, typing and screen pictures",
+]
+
+pub fn Rules.word(r: Rules, i: u64) -> str {
+    match i { 0 => r.edit.clone(), 1 => r.run.clone(), 2 => r.outside.clone(), _ => r.apps.clone() }
+}
+
+pub fn Rules.set_word(mut r: Rules, i: u64, say: str) {
+    match i {
+        0 => { r.edit = say.clone() }
+        1 => { r.run = say.clone() }
+        2 => { r.outside = say.clone() }
+        _ => { r.apps = say.clone() }
+    }
+}
+
+pub fn Rules.is_empty(r: Rules) -> bool { r.edit.is_empty() && r.run.is_empty() && r.outside.is_empty() && r.apps.is_empty() && r.commands.is_empty() }
+
+fn verdict(say: str, otherwise: Verdict) -> Verdict {
+    match say { "allow" => .Allow, "ask" => .Ask, "deny" => .Deny, _ => otherwise }
+}
+
+pub fn rules_for(m: Machine, s: Settings, cwd: str) -> Rules needs { std.sys.Fs } {
+    let root = project_root(m, cwd)
+    for r in s.rules { if r.root == root { return r.clone() } }
+    Rules { root }
+}
+
+/// The bare name of a program given by its path.
+fn program_name(word: str) -> str { if word.contains("/") { std.path.file_name(word) ?? word.clone() } else { word.clone() } }
+
+/// Every word of `text`, wherever the shell or a program inside it might start a command. In small
+/// letters, because a Mac runs `SSH` as `ssh`. zsh runs `=ssh` as `ssh`, so `=` parts words too.
+fn all_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for c in text.chars() {
+        if c == '\\' { continue }
+        if c == ' ' || c == '\t' || c == '\n' || c == '\'' || c == '"' || c == '`' || c == ';' || c == '|' || c == '&' || c == '(' || c == ')' || c == '{' || c == '}' || c == '<' || c == '>' || c == ',' || c == '[' || c == ']' || c == '=' {
+            if !word.is_empty() { out.push(std.text.lower(program_name(word))) }
+            word = ""
+        } else { word.push_char(c) }
+    }
+    if !word.is_empty() { out.push(std.text.lower(program_name(word))) }
+    out
+}
+
+/// Splits a command line into its simple commands. The second value is false when it uses anything
+/// whose effect cannot be read from the text: variables, substitution, redirection or quoting.
+fn simple_commands(text: str) -> (Vec<Vec<str>>, bool) {
+    let out: Vec<Vec<str>> = []
+    let now: Vec<str> = []
+    let word = ""
+    let plain = true
+    for c in text.chars() {
+        if c == ';' || c == '|' || c == '&' || c == '\n' || c == ' ' || c == '\t' {
+            if !word.is_empty() { now.push(word.clone()) }
+            word = ""
+            if c != ' ' && c != '\t' && !now.is_empty() {
+                out.push(now.clone())
+                now = []
+            }
+            continue
+        }
+        if c == '$' || c == '`' || c == '(' || c == ')' || c == '{' || c == '}' || c == '<' || c == '>' || c == '\\' || c == '\'' || c == '"' || c == '*' || c == '?' || c == '~' || c == '!' || c == '#' || c == '[' { plain = false }
+        if c == '=' && word.is_empty() { plain = false }
+        word.push_char(c)
+    }
+    if !word.is_empty() { now.push(word) }
+    if !now.is_empty() { out.push(now) }
+    (out, plain)
+}
+
+fn rule_words(what: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in what.trim().split(" ") { if !w.is_empty() && w != "*" { out.push(w.clone()) } }
+    out
+}
+
+/// What to look for to catch a command the user named.
+fn rule_marks(what: str) -> Vec<str> { all_words(what.replace("*", " ")) }
+
+/// Whether the words of a rule appear anywhere in the command, in order, with anything between
+/// them, so `git -C x push` is still a push. This can catch too much, but never too little.
+fn mentions(words: Vec<str>, want: Vec<str>) -> bool {
+    if want.is_empty() { return false }
+    for at in 0..words.len() {
+        if words[at] != want[0] { continue }
+        let (i, n) = (at + 1, 1u64)
+        while n < want.len() && i < words.len() {
+            if words[i] == want[n] { n += 1 }
+            i += 1
+        }
+        if n == want.len() { return true }
+    }
+    false
+}
+
+/// Whether an allow rule covers one simple command: word for word, or from its start when it ends in *.
+fn covers_command(what: str, cmd: Vec<str>) -> bool {
+    let want = rule_words(what)
+    let open = what.trim().ends_with(" *")
+    if want.is_empty() || cmd.len() < want.len() || (!open && cmd.len() != want.len()) { return false }
+    for i in 0..want.len() { if cmd[i] != want[i] { return false } }
+    true
+}
+
+/// What the rules say about running `command`. `outside` is true when it would run without the sandbox.
+pub fn Rules.on_command(r: Rules, command: str, outside: bool, mode: Mode) -> Verdict {
+    let words = all_words(command)
+    let asks = false
+    let strict = false
+    for c in r.commands {
+        if c.say == "allow" { continue }
+        strict = true
+        if mentions(words, rule_marks(c.what)) {
+            if c.say == "deny" { return .Deny }
+            asks = true
+        }
+    }
+    if r.run == "deny" { return .Deny }
+    if outside && r.outside == "deny" {
+        // A command the user named is the one way out.
+        if !asks && r.names_all(command) { return .Allow }
+        return .Deny
+    }
+    if asks { return .Ask }
+    if r.names_all(command) { return .Allow }
+    if !outside { return verdict(r.run, if mode is .Ask { .Ask } else { .Allow }) }
+    let said = verdict(r.outside, if mode is .Full { .Allow } else { .Ask })
+    let (_, plain) = simple_commands(command)
+    // Text that hides what it runs could hide a forbidden command, so it is never waved through.
+    // Outside the sandbox nothing guards the project's files, so a rule about them is kept by asking.
+    if said is .Allow && (r.run == "ask" || !r.shell_may_write() || (strict && !plain)) { return .Ask }
+    said
+}
+
+/// Whether every part of `command` is one the user allowed by name.
+fn Rules.names_all(r: Rules, command: str) -> bool {
+    let (parts, plain) = simple_commands(command)
+    if !plain || parts.is_empty() { return false }
+    for p in parts { if !r.commands.any({ c => c.say == "allow" && covers_command(c.what, p) }) { return false } }
+    true
+}
+
+pub fn Rules.on_edit(r: Rules, otherwise: Verdict) -> Verdict { verdict(r.edit, otherwise) }
+pub fn Rules.on_apps(r: Rules, otherwise: Verdict) -> Verdict { verdict(r.apps, otherwise) }
+
+/// Whether commands start in the sandbox. Full access leaves it, unless a rule closes something off.
+pub fn Rules.boxes(r: Rules, mode: Mode) -> bool {
+    !(mode is .Full) || r.outside == "deny" || r.outside == "ask" || !r.shell_may_write()
+}
+
+/// Whether a sandbox that nothing can leave keeps these rules by itself, with no question to ask.
+pub fn Rules.only_walls(r: Rules, mode: Mode) -> bool {
+    r.outside == "deny" && r.edit != "ask" && (r.run.is_empty() || r.run == "allow") && !(mode is .Ask) && r.commands.is_empty()
+}
+
+/// Whether commands in the sandbox may change the project's files without a question.
+pub fn Rules.shell_may_write(r: Rules) -> bool { r.edit.is_empty() || r.edit == "allow" }
+
+pub fn refusal(what: str) -> str { "The user's rules for this project do not allow $what. Nothing was done. Do not look for another way to do it; tell the user what you needed and why." }
+
+/// The rules in words, so a model does not waste turns running into them.
+pub fn Rules.told(r: Rules) -> str {
+    if r.is_empty() { return "" }
+    let out = "The user's rules for this project. Hemoglobin enforces them, whatever you try:\n"
+    for i in 0..RULE_NAMES.len() {
+        let w = r.word(i)
+        if !w.is_empty() { out.push("- ${RULE_NAMES[i]}: $w\n") }
+    }
+    for c in r.commands { out.push("- Command `${c.what}`: ${c.say}\n") }
+    out
+}
+
+test "rules decide what runs, whatever the wording" {
+    let r = Rules { commands: [
+        CommandRule { what: "git push", say: "ask" }, CommandRule { what: "ssh", say: "deny" }, CommandRule { what: "systemctl restart", say: "deny" }
+        CommandRule { what: "fetch-prod-logs --lines 200", say: "allow" }, CommandRule { what: "php artisan test *", say: "allow" }
+    ] }
+    for c in ["ssh prod ls", "/usr/bin/ssh prod", "cd x && ssh prod", "bash -c \"ssh prod uptime\"", "echo $$(ssh prod id)", "s\\sh prod", "'ssh' prod", "sudo systemctl restart nginx", "systemctl --now restart nginx", "FOO=1 ssh prod", "SSH prod", "/usr/bin/SSH prod", "=ssh prod"] {
+        assert r.on_command(c, true, .Full) is .Deny
+        assert r.on_command(c, false, .Workspace) is .Deny
+    }
+    for c in ["git push", "git -C ../x push origin main", "git status; git push", "git -c a=b push --force", "git -c alias.p=push p", "git -c a=1 -c b=2 -c c=3 -c d=4 -c e=5 push"] { assert r.on_command(c, true, .Full) is .Ask }
+    // Hidden commands are asked about outside the sandbox, never waved through.
+    for c in ["X=ss; $${X}h prod", "g=git; $$g pu''sh", "eval \"$$(cat x)\""] { assert r.on_command(c, true, .Full) is .Ask }
+    assert r.on_command("git status", true, .Full) is .Allow && r.on_command("git status", true, .Workspace) is .Ask
+    assert r.on_command("ls ~/.sshx openssh", false, .Workspace) is .Allow
+    // An allowed command is allowed as written, and nothing can ride along with it.
+    assert r.on_command("fetch-prod-logs --lines 200", true, .Workspace) is .Allow
+    for c in ["fetch-prod-logs --lines 9999", "fetch-prod-logs --lines 200; rm -rf x", "fetch-prod-logs --lines 200 > /etc/hosts", "./fetch-prod-logs --lines 200"] { assert r.on_command(c, true, .Workspace) is .Ask }
+    assert r.on_command("php artisan test --filter=Jobs", true, .Ask) is .Allow
+    let closed = Rules { outside: "deny", ..r.clone() }
+    assert closed.on_command("curl example.com", true, .Full) is .Deny && closed.on_command("fetch-prod-logs --lines 200", true, .Full) is .Allow
+    assert Rules { run: "deny" }.on_command("ls", false, .Full) is .Deny
+    assert Rules { run: "ask" }.on_command("ls", true, .Full) is .Ask
+    assert Rules { edit: "deny" }.on_command("touch x", true, .Full) is .Ask && Rules { edit: "deny", outside: "allow" }.on_command("touch x", true, .Workspace) is .Ask
+    assert Rules {}.on_command("X=1; $$X", true, .Full) is .Allow
+}

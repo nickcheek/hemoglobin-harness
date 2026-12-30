@@ -1,0 +1,722 @@
+/// Subscription accounts. Hemoglobin runs the official `claude` and `codex` programs, which sign in and
+/// talk to their services themselves; Hemoglobin only exchanges messages with them and never reads
+/// their sign-in tokens. A program stays running between turns so the next one starts at once.
+namespace hemoglobin
+
+/// A plan program kept ready for one conversation.
+pub linear struct Warm {
+    child: std.sys.IoChild
+    buf: std.bytes.Bytes
+    scanned: u64
+    /// Which conversation and settings this process holds. Another key means it cannot be reused.
+    key: str
+    session: str
+    next_id: u64
+}
+
+priv enum Line { Text(str), Quiet, Closed }
+
+/// Environment for the plan programs: without API keys, so they use the plan sign-in.
+priv fn plan_env(m: Machine) -> Vec<str> {
+    let out: Vec<str> = []
+    for kv in m.env { if !kv.starts_with("PATH=") { out.push(kv.clone()) } }
+    out.append_cloned(m.test_env)
+    out.push("PATH=${m.home}/.local/bin:/opt/homebrew/bin:/usr/local/bin:${m.path}")
+    out
+}
+
+fn start(m: Machine, argv: Vec<str>, cwd: str, key: str) -> Warm needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.argv_command(argv)
+    std.sys.in_dir(mut cmd, cwd)
+    cmd.env = .Some(plan_env(m))
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stderr: .Null, own_group: true, ..std.sys.SpawnOptions.piped() })?
+    Warm { child: move child, buf: std.bytes.Bytes.new(), scanned: 0, key: key.clone(), session: "", next_id: 1 }
+}
+
+pub fn Warm.stop(move w: Warm) needs { std.sys.Process } {
+    let Warm { child, .. } = move w
+    child.abort()
+}
+
+fn Warm.send(mut w: Warm, line: str) -> bool {
+    let text = "$line\n"
+    (try w.child.write_all(text)) is .Ok(_)
+}
+
+/// The next whole line, or `.Quiet` after a short wait.
+fn Warm.line(mut w: Warm) -> Line {
+    loop {
+        while w.scanned < w.buf.len() {
+            if w.buf.view_of()[w.scanned] == '\n' {
+                let text = std.text.from_utf8_lossy(w.buf.view_range(0, w.scanned))
+                w.buf.consume(w.scanned + 1)
+                w.scanned = 0
+                return .Text(text)
+            }
+            w.scanned += 1
+        }
+        let n = w.child.read_stdout_within(mut w.buf, 100_000_000) catch {
+            std.sys.IoError { kind, .. } => return if kind is .TimedOut { .Quiet } else { .Closed }
+        }
+        if n == 0 { return .Closed }
+    }
+}
+
+fn warm_key(job: Job) -> str {
+    "${job.account.backend.tag()}|${job.session}|${job.rev}|${job.model}|${job.effort}|${job.mode.tag()}|${job.rules.root}:${job.rules.rev}|${job.cwd}"
+}
+
+/// The same key as it will read at the start of the next turn.
+fn next_key(job: Job, session: str) -> str {
+    "${job.account.backend.tag()}|$session|${job.rev + 1}|${job.model}|${job.effort}|${job.mode.tag()}|${job.rules.root}:${job.rules.rev}|${job.cwd}"
+}
+
+fn give_up(h: Hub, run: u64, text: str) needs { std.sys.Net } {
+    h.emit(.Notice { run, text: text.clone(), error: true })
+    h.emit(.Done { run, ok: false, limit: false })
+}
+
+fn is_plan_limit(text: str) -> bool {
+    let t = text.lower()
+    t.contains("usage limit") || t.contains("hit your limit") || t.contains("limit reached") || t.contains("out of extra usage")
+}
+
+// ---- Claude plan ----
+
+fn claude_args(prog: str, job: Job) -> Vec<str> {
+    let a: Vec<str> = [
+        prog.clone(), "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+        "--include-partial-messages", "--permission-prompt-tool", "stdio", "--setting-sources", "", "--strict-mcp-config",
+    ]
+    // With rules, Claude Code asks Hemoglobin before every command and change, and Hemoglobin decides.
+    if job.closed { a.append_cloned(["--permission-mode", "manual", "--tools", "Read,Glob,Grep"]) } else if !job.rules.is_empty() && !(job.mode is .ReadOnly) {
+        let hands = if job.rules.edit == "deny" { "" } else { "Edit,Write,NotebookEdit," }
+        let web = if job.rules.outside == "deny" { "" } else { "WebSearch,WebFetch," }
+        let boxed = job.rules.boxes(job.mode)
+        let shut = if job.rules.shell_may_write() { "" } else { ",\"filesystem\":{\"denyWrite\":[${q(job.cwd)}]}" }
+        let box = if boxed { "\"sandbox\":{\"enabled\":true,\"autoAllowBashIfSandboxed\":false$shut}," } else { "" }
+        a.append_cloned([
+            "--permission-mode", "manual", "--tools", "Bash,Read,${hands}Glob,Grep,${web}Task",
+            "--settings", "{$box\"permissions\":{\"ask\":[\"Bash\",\"Edit\",\"Write\",\"NotebookEdit\"]}}",
+        ])
+    } else { match job.mode {
+        .ReadOnly => a.append_cloned(["--permission-mode", "manual", "--tools", "Read,Glob,Grep,WebSearch,WebFetch"])
+        .Ask => a.append_cloned(["--permission-mode", "manual", "--tools", "Bash,Read,Edit,Write,Glob,Grep,WebSearch,WebFetch,NotebookEdit,Task"])
+        .Full => a.append_cloned(["--permission-mode", "bypassPermissions", "--tools", "Bash,Read,Edit,Write,Glob,Grep,WebSearch,WebFetch,NotebookEdit,Task"])
+        .Workspace => a.append_cloned([
+            "--permission-mode", "acceptEdits", "--tools", "Bash,Read,Edit,Write,Glob,Grep,WebSearch,WebFetch,NotebookEdit,Task",
+            "--settings", r#"{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true}}"#,
+        ])
+    } }
+    if !job.model.is_empty() { a.append_cloned(["--model", job.model.clone()]) }
+    if !job.effort.is_empty() { a.append_cloned(["--effort", job.effort.clone()]) }
+    if !job.session.is_empty() { a.append_cloned(["--resume", job.session.clone()]) }
+    a
+}
+
+/// What the project's rules say about something Claude Code wants to do.
+fn claude_verdict(m: Machine, job: Job, name: str, input: std.json.Value) -> Verdict needs { std.sys.Fs } {
+    if job.closed {
+        let asked = jstr(input, "file_path")
+        let at = real_path(m, job.cwd, if asked.is_empty() { jstr(input, "path") } else { asked })
+        return if ["Read", "Glob", "Grep"].any({ k => k == name }) && inside(job.cwd, at) { .Allow } else { .Deny }
+    }
+    let r = job.rules
+    let open: Verdict = if job.mode is .Full { .Allow } else { .Ask }
+    match name {
+        "Bash" => r.on_command(jstr(input, "command"), jbool(input, "dangerouslyDisableSandbox") || !r.boxes(job.mode), job.mode)
+        "SandboxNetworkAccess" => verdict(r.outside, .Ask)
+        "Edit" | "Write" | "NotebookEdit" => {
+            let asked = jstr(input, "file_path")
+            let path = real_path(m, job.cwd, if asked.is_empty() { jstr(input, "notebook_path") } else { asked })
+            if is_secret(m, path) || r.edit == "deny" { return .Deny }
+            if inside(job.cwd, path) && !in_git(path) { return r.on_edit(if job.mode is .Ask { .Ask } else { .Allow }) }
+            if r.outside == "deny" { .Deny } else if r.edit == "ask" { .Ask } else { verdict(r.outside, open) }
+        }
+        "WebFetch" | "WebSearch" => verdict(r.outside, open)
+        "Read" | "Glob" | "Grep" => {
+            let asked = jstr(input, "file_path")
+            let path = real_path(m, job.cwd, if asked.is_empty() { jstr(input, "path") } else { asked })
+            if is_secret(m, path) { .Deny } else if inside(job.cwd, path) { .Allow } else { verdict(r.outside, open) }
+        }
+        _ => open
+    }
+}
+
+fn claude_say(text: str) -> str {
+    "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":${q(text)}}}"
+}
+
+fn claude_title(input: std.json.Value) -> str {
+    for k in ["command", "file_path", "pattern", "query", "url", "description", "host", "path"] {
+        let s = jstr(input, k)
+        if !s.is_empty() { return s }
+    }
+    ""
+}
+
+fn claude_detail(input: std.json.Value) -> str {
+    let old = jstr(input, "old_string")
+    let new = jstr(input, "new_string")
+    if !old.is_empty() || !new.is_empty() { return diff_text(old, new) }
+    let content = jstr(input, "content")
+    if !content.is_empty() { return diff_text("", content) }
+    claude_title(input)
+}
+
+/// Text of a tool result, whether it came as a string or as blocks.
+fn result_text(c: std.json.Value) -> str {
+    if c.as_str() is .Some(s) { return s }
+    let out = ""
+    for i in 0..c.len() { if c.at_view(i) is .Some(b) { out.push(jstr(b, "text")) } }
+    out
+}
+
+/// Runs one turn with the `claude` program and returns the process if it can serve the next one.
+pub fn run_claude_turn(h: Hub, job: Job, move old: Option<Warm>) -> Option<Warm>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net }
+{
+    let run = job.run
+    let w = match reuse(move old, warm_key(job)) {
+        .Some(w) => w
+        .None => {
+            let .Some(prog) = h.sys.program("claude") else {
+                give_up(h, run, "Claude Code is not installed, and the Claude plan needs it. Install it from claude.com/claude-code.")
+                return .None
+            }
+            start(h.sys, claude_args(prog, job), job.cwd, "") catch {
+                std.sys.IoError { kind, .. } => {
+                    give_up(h, run, "Could not start Claude Code: $kind")
+                    return .None
+                }
+            }
+        }
+    }
+    let told = preamble(h.sys, job, job.session.is_empty())
+    let ask = "$told${job.prompt}"
+    if !w.send(claude_say(ask)) {
+        w.stop()
+        give_up(h, run, "Claude Code stopped before the message was sent. Try again.")
+        return .None
+    }
+    h.emit(.Told { run, text: told })
+    let session = job.session.clone()
+    let names: Map<str, str> = Map.new()
+    loop {
+        if h.stopped(run) {
+            w.stop()
+            h.emit(.Done { run, ok: true, limit: false })
+            return .None
+        }
+        let text = match w.line() {
+            .Text(t) => t
+            .Quiet => continue
+            .Closed => {
+                w.stop()
+                give_up(h, run, "Claude Code stopped unexpectedly. Try again.")
+                return .None
+            }
+        }
+        let v = jparse(text)
+        // Work inside a helper agent is summarized by the helper's own result.
+        let nested = !jstr(v, "parent_tool_use_id").is_empty()
+        match jstr(v, "type") {
+            "system" => {
+                let id = jstr(v, "session_id")
+                if jstr(v, "subtype") == "init" && !id.is_empty() && id != session {
+                    session = id.clone()
+                    h.emit(.Session { run, id })
+                }
+                if jstr(v, "subtype") == "compact_boundary" { h.emit(.Notice { run, text: COMPACTED, error: false }) }
+            }
+            "stream_event" => {
+                if nested { continue }
+                let e = jget(v, "event")
+                let d = jget(e, "delta")
+                match jstr(d, "type") {
+                    "text_delta" => h.emit(.Text { run, delta: jstr(d, "text") })
+                    "thinking_delta" => h.emit(.Thinking { run, delta: jstr(d, "thinking") })
+                    _ => {}
+                }
+            }
+            "assistant" => {
+                if nested { continue }
+                let blocks = jget(jget(v, "message"), "content")
+                for i in 0..blocks.len() {
+                    let .Some(b) = blocks.at_view(i) else { continue }
+                    if jstr(b, "type") != "tool_use" { continue }
+                    let input = jget(b, "input")
+                    let id = jstr(b, "id")
+                    names.insert(id.clone(), claude_detail(input))
+                    h.emit(.ToolStart { run, id, name: jstr(b, "name"), title: claude_title(input), input: input.encode() })
+                }
+            }
+            "user" => {
+                if nested { continue }
+                let blocks = jget(jget(v, "message"), "content")
+                for i in 0..blocks.len() {
+                    let .Some(b) = blocks.at_view(i) else { continue }
+                    if jstr(b, "type") != "tool_result" { continue }
+                    let id = jstr(b, "tool_use_id")
+                    let bad = jbool(b, "is_error")
+                    let detail = names.get(id) ?? ""
+                    let out = if !bad && (detail.starts_with("- ") || detail.starts_with("+ ")) { detail } else { clip(result_text(jget(b, "content"))) }
+                    h.emit(.ToolEnd { run, id, output: out, status: if bad { .Failed } else { .Ok }, read: "" })
+                }
+            }
+            "control_request" => {
+                let req = jget(v, "request")
+                let rid = q(jstr(v, "request_id"))
+                if jstr(req, "subtype") != "can_use_tool" {
+                    let _ = w.send("{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":$rid,\"error\":\"Not supported\"}}")
+                    continue
+                }
+                let input = jget(req, "input")
+                let name = jstr(req, "tool_name")
+                let what = match name {
+                    "Bash" => "Run a command"
+                    "SandboxNetworkAccess" => "Connect to ${jstr(input, "host")}"
+                    "Edit" | "Write" | "NotebookEdit" => "Change ${jstr(input, "file_path")}"
+                    _ => "Use $name"
+                }
+                let boxed = if job.rules.is_empty() { job.mode is .Workspace } else { job.rules.boxes(job.mode) }
+                let free = !boxed || input.encode().contains("\"dangerouslyDisableSandbox\":true")
+                if name == "Bash" && free { what = "Run without the sandbox" }
+                let rule = if name == "Bash" { "${if free { "free" } else { "shell" }}:${jstr(input, "command")}" } else if name == "Edit" || name == "Write" { "write:${jstr(input, "file_path")}" } else { "$name:${input.encode()}" }
+                let ruled = if job.rules.is_empty() && !job.closed { Verdict.Ask } else { claude_verdict(h.sys, job, name, input) }
+                let said = match ruled {
+                    .Allow => Answer.Allow
+                    .Deny => Answer.Deny
+                    .Ask => h.ask(run, jstr(v, "request_id"), rule, what, claude_detail(input))
+                }
+                let reply = if job.closed && ruled is .Deny { "{\"behavior\":\"deny\",\"message\":\"Only files in this folder can be read here.\"}" } else if ruled is .Deny { "{\"behavior\":\"deny\",\"message\":${q(refusal("this"))}}" } else if said is .Deny {
+                    "{\"behavior\":\"deny\",\"message\":\"The user declined this. Do not retry it; ask or take another approach.\"}"
+                } else { "{\"behavior\":\"allow\",\"updatedInput\":${input.encode()}}" }
+                let _ = w.send("{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":$rid,\"response\":$reply}}")
+            }
+            "result" => {
+                let u = jget(v, "usage")
+                let cached = ju64(u, "cache_read_input_tokens")
+                h.emit(.Spent { run, usage: Usage {
+                    input: ju64(u, "input_tokens") + cached + ju64(u, "cache_creation_input_tokens")
+                    cached
+                    output: ju64(u, "output_tokens")
+                } })
+                let said = jstr(v, "result")
+                if jbool(v, "is_error") {
+                    w.stop()
+                    let limit = is_plan_limit(said)
+                    let hint = if said.contains("/login") { "Claude Code is not signed in. Open Accounts and choose Sign in." } else if said.is_empty() { "Claude Code reported an error." } else { said }
+                    h.emit(.Notice { run, text: hint, error: true })
+                    h.emit(.Done { run, ok: false, limit })
+                    return .None
+                }
+                let more = h.take_steer(run)
+                if !more.is_empty() && w.send(claude_say(std.text.join(more, "\n\n"))) { continue }
+                w.key = next_key(job, session)
+                h.emit(.Done { run, ok: true, limit: false })
+                report_context(h, job, mut w)
+                return .Some(move w)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Asks Claude Code what fills its context. The turn is already over, so nobody waits for this.
+fn report_context(h: Hub, job: Job, mut w: Warm) needs { std.sys.Clock, std.sys.Net } {
+    let id = "context-${job.run}"
+    if !w.send("{\"type\":\"control_request\",\"request_id\":${q(id)},\"request\":{\"subtype\":\"get_context_usage\"}}") { return }
+    let until = std.sys.Clock.now() + 3_000_000_000
+    while std.sys.Clock.now() < until {
+        let text = match w.line() {
+            .Text(t) => t
+            .Quiet => continue
+            .Closed => return
+        }
+        let r = jget(jparse(text), "response")
+        if jstr(r, "request_id") != id { continue }
+        let v = jget(r, "response")
+        let list = jget(v, "categories")
+        let parts: Vec<Part> = []
+        for i in 0..list.len() {
+            let .Some(c) = list.at_view(i) else { continue }
+            // Messages are listed one by one from Hemoglobin's own record.
+            if jstr(c, "kind") == "used" && jstr(c, "id") != "messages" && jstr(c, "name") != "Messages" { parts.push(Part { name: jstr(c, "name"), tokens: ju64(c, "tokens") }) }
+        }
+        return h.emit(.Context { thread: job.thread.clone(), account: job.account.id.clone(), used: ju64(v, "totalTokens"), parts })
+    }
+}
+
+/// Keeps `old` if it holds exactly this conversation and is still running.
+fn reuse(move old: Option<Warm>, key: str) -> Option<Warm> needs { std.sys.Process } {
+    match move old {
+        .Some(w) => {
+            let alive = (try w.child.try_wait()) is .Ok(.None)
+            if alive && w.key == key { return .Some(move w) }
+            w.stop()
+            .None
+        }
+        .None => .None
+    }
+}
+
+// ---- ChatGPT plan ----
+
+fn Warm.call(mut w: Warm, method: str, params: str) -> u64 {
+    let id = w.next_id
+    w.next_id += 1
+    let _ = w.send("{\"id\":$id,\"method\":${q(method)},\"params\":$params}")
+    id
+}
+
+/// Waits for the answer to request `id`. Returns null if the program closed or took too long.
+fn Warm.answer(mut w: Warm, id: u64) -> std.json.Value needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + 60_000_000_000
+    while std.sys.Clock.now() < until {
+        match w.line() {
+            .Text(t) => {
+                let v = jparse(t)
+                if v.get_view("id") is .Some(_) && jstr(v, "method").is_empty() && ju64(v, "id") == id { return v }
+            }
+            .Quiet => {}
+            .Closed => return .Null
+        }
+    }
+    .Null
+}
+
+/// Starts `codex app-server` and completes its handshake.
+fn open_codex(m: Machine, cwd: str) -> Option<Warm> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let prog = m.program("codex")?
+    let w = start(m, [prog, "app-server"], cwd, "") catch { std.sys.IoError { .. } => return .None }
+    let id = w.call("initialize", r#"{"clientInfo":{"name":"hemoglobin","title":"Hemoglobin","version":"0.1.0"}}"#)
+    if jget(w.answer(id), "result").is_null() {
+        w.stop()
+        return .None
+    }
+    let _ = w.send(r#"{"method":"initialized","params":{}}"#)
+    .Some(move w)
+}
+
+fn codex_input(text: str) -> str { "[{\"type\":\"text\",\"text\":${q(text)}}]" }
+
+/// Shows a Codex item as a tool row. Returns false for items that are not tools.
+fn codex_item(h: Hub, run: u64, item: std.json.Value, done: bool) -> bool needs { std.sys.Net } {
+    let id = jstr(item, "id")
+    let kind = jstr(item, "type")
+    let (name, title, body) = match kind {
+        "commandExecution" => ("shell", jstr(item, "command"), jstr(item, "aggregatedOutput"))
+        "fileChange" => {
+            let changes = jget(item, "changes")
+            let paths: Vec<str> = []
+            let diffs = ""
+            for i in 0..changes.len() {
+                let .Some(c) = changes.at_view(i) else { continue }
+                paths.push(jstr(c, "path"))
+                diffs.push("${jstr(c, "path")}\n${jstr(c, "diff")}\n")
+            }
+            ("edit_file", std.text.join(paths, ", "), diffs)
+        }
+        "webSearch" => ("web_search", jstr(item, "query"), "")
+        "mcpToolCall" => (jstr(item, "tool"), jstr(item, "server"), "")
+        _ => return false
+    }
+    if !done || kind == "webSearch" { h.emit(.ToolStart { run, id: id.clone(), name, title, input: "" }) }
+    if done {
+        let status: Status = match jstr(item, "status") { "failed" => .Failed, "declined" => .Declined, _ => .Ok }
+        h.emit(.ToolEnd { run, id, output: clip(body), status, read: "" })
+    }
+    true
+}
+
+/// Runs one turn with `codex app-server` and returns the process if it can serve the next one.
+pub fn run_codex_turn(h: Hub, job: Job, move old: Option<Warm>) -> Option<Warm>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net }
+{
+    let run = job.run
+    let folder_only = "{\"type\":\"workspaceWrite\",\"writableRoots\":[${q(job.cwd)}],\"networkAccess\":false}"
+    let (policy, sandbox, box) = match job.mode {
+        .ReadOnly => ("never", "read-only", r#"{"type":"readOnly"}"#)
+        // Codex runs an approved command again without the sandbox if the sandbox stopped it, so an
+        // approval always counts as leave to go outside.
+        .Ask => ("untrusted", "workspace-write", folder_only.clone())
+        .Workspace => ("on-request", "workspace-write", folder_only.clone())
+        .Full => ("never", "danger-full-access", r#"{"type":"dangerFullAccess"}"#)
+    }
+    if !job.rules.is_empty() && !(job.mode is .ReadOnly) {
+        // With rules, Codex asks Hemoglobin before anything but plain reading, and Hemoglobin decides.
+        // Where nothing may go outside and nothing needs a question, it is not given the chance to ask.
+        policy = if job.rules.only_walls(job.mode) { "never" } else { "untrusted" }
+        if !job.rules.shell_may_write() {
+            sandbox = "read-only"
+            box = r#"{"type":"readOnly"}"#
+        } else if job.rules.boxes(job.mode) {
+            sandbox = "workspace-write"
+            box = folder_only.clone()
+        }
+    }
+    // A closed turn runs under a permission profile that can read its folder and the system's own
+    // files. Plain read-only would let it read the whole disk.
+    let access = if job.closed { "" } else { ",\"sandbox\":${q(sandbox)}" }
+    let limits = if job.closed { ",\"web_search\":\"disabled\",\"default_permissions\":\"hemoglobin-closed\",\"permissions\":{\"hemoglobin-closed\":{\"filesystem\":{\":minimal\":\"read\",${q(job.cwd)}:\"read\"}}}" } else if job.rules.outside == "deny" { ",\"web_search\":\"disabled\"" } else { "" }
+    let kept = reuse(move old, warm_key(job))
+    let fresh = kept.is_none()
+    let w = match move kept {
+        .Some(w) => w
+        .None => {
+            let .Some(w) = open_codex(h.sys, job.cwd) else {
+                give_up(h, run, "Could not start Codex, which the ChatGPT plan needs. Install it, then sign in from Accounts.")
+                return .None
+            }
+            w
+        }
+    }
+    if fresh {
+        let model = if job.model.is_empty() { "" } else { "\"model\":${q(job.model)}," }
+        let common = "$model\"cwd\":${q(job.cwd)},\"approvalPolicy\":${q(policy)}$access,\"config\":{\"project_doc_max_bytes\":0$limits}"
+        let id = if job.session.is_empty() { w.call("thread/start", "{$common}") } else {
+            w.call("thread/resume", "{\"threadId\":${q(job.session)},\"excludeTurns\":true,$common}")
+        }
+        let got = w.answer(id)
+        w.session = jstr(jget(jget(got, "result"), "thread"), "id")
+        if w.session.is_empty() {
+            w.stop()
+            let why = jstr(jget(got, "error"), "message")
+            give_up(h, run, if why.is_empty() { "Codex did not open the conversation. Check the sign-in in Accounts." } else { why })
+            return .None
+        }
+        if job.closed && jstr(jget(jget(got, "result"), "activePermissionProfile"), "id") != "hemoglobin-closed" {
+            // A Codex that does not know the profile could read anything, so nothing is sent to it.
+            w.stop()
+            give_up(h, run, "This version of Codex did not confirm that it would read only the chosen projects, so nothing was sent. Update Codex, or use another model.")
+            return .None
+        }
+        if w.session != job.session { h.emit(.Session { run, id: w.session.clone() }) }
+    }
+    let told = preamble(h.sys, job, job.session.is_empty())
+    let ask = "$told${job.prompt}"
+    let more = ""
+    if !job.model.is_empty() { more.push(",\"model\":${q(job.model)}") }
+    if !job.effort.is_empty() { more.push(",\"effort\":${q(job.effort)}") }
+    let thread = q(w.session)
+    let start_id = w.call("turn/start", "{\"threadId\":$thread,\"input\":${codex_input(ask)},\"approvalPolicy\":${q(policy)}${if job.closed { "" } else { ",\"sandboxPolicy\":$box" }},\"summary\":\"auto\"$more}")
+    h.emit(.Told { run, text: told })
+    let turn = ""
+    let diffs: Map<str, str> = Map.new()
+    let limit = false
+    let warned = false
+    loop {
+        if h.stopped(run) {
+            w.stop()
+            h.emit(.Done { run, ok: true, limit: false })
+            return .None
+        }
+        if !turn.is_empty() {
+            for note in h.take_steer(run) {
+                let _ = w.call("turn/steer", "{\"threadId\":$thread,\"expectedTurnId\":${q(turn)},\"input\":${codex_input(note)}}")
+            }
+        }
+        let text = match w.line() {
+            .Text(t) => t
+            .Quiet => continue
+            .Closed => {
+                w.stop()
+                give_up(h, run, "Codex stopped unexpectedly. Try again.")
+                return .None
+            }
+        }
+        let v = jparse(text)
+        let method = jstr(v, "method")
+        let p = jget(v, "params")
+        if method.is_empty() {
+            if ju64(v, "id") == start_id {
+                turn = jstr(jget(jget(v, "result"), "turn"), "id")
+                let why = jstr(jget(v, "error"), "message")
+                if !why.is_empty() {
+                    w.stop()
+                    give_up(h, run, why)
+                    return .None
+                }
+            }
+            continue
+        }
+        if v.get_view("id") is .Some(rid) {
+            let reply = codex_decide(h, job, method, p, diffs, rid.encode())
+            let _ = w.send("{\"id\":${rid.encode()},$reply}")
+            continue
+        }
+        match method {
+            "item/agentMessage/delta" => h.emit(.Text { run, delta: jstr(p, "delta") })
+            "item/reasoning/summaryTextDelta" => h.emit(.Thinking { run, delta: jstr(p, "delta") })
+            "item/reasoning/summaryPartAdded" => h.emit(.Thinking { run, delta: "\n\n" })
+            "item/commandExecution/outputDelta" => h.emit(.ToolOutput { run, id: jstr(p, "itemId"), delta: jstr(p, "delta") })
+            "item/started" | "item/completed" => {
+                let item = jget(p, "item")
+                let changes = jget(item, "changes")
+                let shown = ""
+                for i in 0..changes.len() {
+                    if changes.at_view(i) is .Some(c) { shown.push("${jstr(c, "path")}\n${jstr(c, "diff")}\n") }
+                }
+                if !shown.is_empty() {
+                    diffs.insert(jstr(item, "id"), shown)
+                    let paths: Vec<str> = []
+                    for i in 0..changes.len() { if changes.at_view(i) is .Some(c) { paths.push(jstr(c, "path")) } }
+                    diffs.insert("${jstr(item, "id")}/paths", std.text.join(paths, "\n"))
+                }
+                if jstr(item, "type") == "contextCompaction" && method == "item/completed" { h.emit(.Notice { run, text: COMPACTED, error: false }) }
+                if !codex_item(h, run, item, method == "item/completed") && jstr(item, "type") == "agentMessage" && method == "item/completed" {
+                    h.emit(.Text { run, delta: "\n\n" })
+                }
+            }
+            "thread/tokenUsage/updated" => {
+                let last = jget(jget(p, "tokenUsage"), "last")
+                h.emit(.Spent { run, usage: Usage {
+                    input: ju64(last, "inputTokens"), cached: ju64(last, "cachedInputTokens"), output: ju64(last, "outputTokens")
+                } })
+            }
+            "error" => {
+                let e = jget(p, "error")
+                if jstr(e, "codexErrorInfo") == "usageLimitExceeded" { limit = true }
+                if !jbool(p, "willRetry") {
+                    warned = true
+                    h.emit(.Notice { run, text: jstr(e, "message"), error: true })
+                }
+            }
+            "turn/completed" => {
+                let t = jget(p, "turn")
+                let ok = jstr(t, "status") != "failed"
+                let e = jget(t, "error")
+                if jstr(e, "codexErrorInfo") == "usageLimitExceeded" { limit = true }
+                if !ok && !warned { h.emit(.Notice { run, text: jstr(e, "message"), error: true }) }
+                w.key = next_key(job, w.session)
+                h.emit(.Done { run, ok, limit })
+                return .Some(move w)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A command without the shell Codex wraps around it.
+pub fn unwrapped(c: str) -> str {
+    for shell in ["/bin/zsh -lc ", "/bin/bash -lc ", "bash -lc ", "zsh -lc "] {
+        if !c.starts_with(shell) { continue }
+        let body = c[shell.len()..].trim().clone()
+        for mark in ["'", "\""] {
+            if body.len() > 1 && body.starts_with(mark) && body.ends_with(mark) {
+                let bare = body[1..body.len() - 1].clone()
+                if !bare.contains("'") && !bare.contains("\"") { return bare }
+            }
+        }
+        return body
+    }
+    c.clone()
+}
+
+/// Whether every one of `paths` is known and in the folder, leaving git's own files out.
+fn within(m: Machine, cwd: str, paths: str) -> bool needs { std.sys.Fs } {
+    if paths.trim().is_empty() { return false }
+    for p in paths.lines() {
+        let at = real_path(m, cwd, p)
+        if !inside(cwd, at) || in_git(at) { return false }
+    }
+    true
+}
+
+/// Answers a question from Codex, showing an approval card where one is needed.
+fn codex_decide(h: Hub, job: Job, method: str, p: std.json.Value, diffs: Map<str, str>, id: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net }
+{
+    let run = job.run
+    let card = "codex-$run-$id"
+    let ruled: Verdict = .Ask
+    let (rule, title, detail) = match method {
+        "item/commandExecution/requestApproval" => {
+            let c = jstr(p, "command")
+            let why = jstr(p, "reason")
+            // Codex does not say plainly whether a command would leave the sandbox, so the stricter rule is used.
+            if !job.rules.is_empty() { ruled = job.rules.on_command(unwrapped(c), true, job.mode) }
+            ("free:$c", if why.is_empty() { "Run a command" } else { why }, c)
+        }
+        "item/fileChange/requestApproval" => {
+            let item = jstr(p, "itemId")
+            if !job.rules.is_empty() {
+                ruled = job.rules.on_edit(if job.mode is .Ask { .Ask } else { .Allow })
+                if !(ruled is .Deny) && !within(h.sys, job.cwd, diffs.get("$item/paths") ?? "") { ruled = if job.rules.outside == "deny" { .Deny } else { .Ask } }
+            }
+            // Codex names a change by a one-off number, so there is nothing lasting to always allow.
+            ("", "Change files", diffs.get(item) ?? jstr(p, "reason"))
+        }
+        _ => return "\"error\":{\"code\":-32601,\"message\":\"Hemoglobin does not support this request.\"}"
+    }
+    if ruled is .Deny { return "\"result\":{\"decision\":\"decline\"}" }
+    if ruled is .Allow { return "\"result\":{\"decision\":\"accept\"}" }
+    match h.ask(run, card, rule, title, detail) {
+        .Deny => "\"result\":{\"decision\":\"decline\"}"
+        _ => "\"result\":{\"decision\":\"accept\"}"
+    }
+}
+
+// ---- Sign-in ----
+
+/// Asks Claude Code whether it is signed in to a plan, and what to say about it.
+fn claude_status(m: Machine) -> (bool, str) needs { std.sys.Fs, std.sys.Process } {
+    let .Some(prog) = m.program("claude") else { return (false, "Claude Code is not installed") }
+    let cmd = std.sys.argv_command([prog, "auth", "status"])
+    cmd.env = .Some(plan_env(m))
+    std.sys.timeout(mut cmd, 30_000_000_000)
+    let text = output_of(cmd) ?? ""
+    if text.trim().is_empty() { return (false, "Claude Code did not answer") }
+    let v = jparse(text)
+    if !jbool(v, "loggedIn") || jstr(v, "authMethod") != "claude.ai" { return (false, "Not signed in") }
+    let plan = jstr(v, "subscriptionType")
+    (true, if plan.is_empty() { "Signed in" } else { "Signed in, $plan plan" })
+}
+
+/// Reports whether a plan account is signed in, and which models it offers.
+pub fn check_plan(h: Hub, a: Account)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net }
+{
+    if a.backend is .ClaudePlan {
+        let (ok, detail) = claude_status(h.sys)
+        return h.emit(.SignIn { account: a.id.clone(), signed_in: ok, detail })
+    }
+    let .Some(w) = open_codex(h.sys, h.sys.home) else {
+        return h.emit(.SignIn { account: a.id.clone(), signed_in: false, detail: "Codex is not installed" })
+    }
+    report_codex(h, a, mut w)
+    w.stop()
+}
+
+fn report_codex(h: Hub, a: Account, mut w: Warm) needs { std.sys.Clock, std.sys.Net } {
+    let id = w.call("account/read", r#"{"refreshToken":false}"#)
+    let who = jget(jget(w.answer(id), "result"), "account")
+    let ok = jstr(who, "type") == "chatgpt"
+    h.emit(.SignIn { account: a.id.clone(), signed_in: ok, detail: if ok { "Signed in, ${jstr(who, "planType")} plan" } else { "Not signed in" } })
+    if !ok { return }
+    let list_id = w.call("model/list", r#"{"limit":50}"#)
+    let list = jget(jget(w.answer(list_id), "result"), "data")
+    let ids: Vec<str> = []
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(m) && !jbool(m, "hidden") { ids.push(jstr(m, "id")) }
+    }
+    if !ids.is_empty() { h.emit(.Models { account: a.id.clone(), ids }) }
+}
+
+/// Opens the provider's own sign-in page in the browser and waits for it to finish.
+pub fn sign_in(h: Hub, a: Account)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net }
+{
+    let (name, args): (str, Vec<str>) = if a.backend is .ClaudePlan { ("claude", ["auth", "login", "--claudeai"]) } else { ("codex", ["login"]) }
+    let .Some(prog) = h.sys.program(name) else {
+        return h.emit(.SignIn { account: a.id.clone(), signed_in: false, detail: "$name is not installed" })
+    }
+    let argv: Vec<str> = [prog]
+    argv.append_cloned(args)
+    let cmd = std.sys.argv_command(argv)
+    cmd.env = .Some(plan_env(h.sys))
+    std.sys.timeout(mut cmd, 600_000_000_000)
+    let _ = try std.sys.Process.run_status(cmd)
+    check_plan(h, a)
+}

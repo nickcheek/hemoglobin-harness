@@ -1,0 +1,422 @@
+namespace hemoglobin
+
+fn sample() -> App {
+    let settings = Settings { accounts: default_accounts(), account: "openai", cwd: "/tmp" }
+    let live: Vec<Access> = []
+    for a in mut settings.accounts {
+        live.push(Access { signed_in: true })
+        a.has_key = true
+    }
+    settings.threads.push(Listing { id: "t", title: "New thread", cwd: "/tmp" })
+    App {
+        settings: move settings, live: move live, current: "t"
+        loaded: [Thread { id: "t", cwd: "/tmp", account: "openai", model: "gpt-6.2-sol" }]
+    }
+}
+
+test "a turn moves from sending to finished, and a second account catches up" {
+    provide { std.sys.Host, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory } {
+        let d = std.test.TempDir.with_prefix("hemoglobin")?
+        defer std.test.TempDir.close_quiet(move d)
+        let h = Hub.open()?
+        defer h.close()
+        h.sys.data = d.path().clone()
+        ui.desktop.CredentialHost.set("Hemoglobin", "openai", "sk-test-key")?
+        ui.desktop.CredentialHost.set("Hemoglobin", "anthropic", "sk-test-key")?
+        let s = sample()
+        let cmds = ui.Cmds.new<Msg>()
+
+        s.field.set("Hello")
+        update(h, mut s, .LineBreak, mut cmds)
+        update(h, mut s, .Submit, mut cmds)
+        assert s.runs.len() == 1 && s.loaded[0].rows[0].text == "Hello" && s.settings.threads[0].title == "Hello"
+        let run = s.runs[0].id
+        take_event(h, mut s, .Sent { run, json: "{}" })
+        take_event(h, mut s, .Text { run, delta: "Hal" })
+        take_event(h, mut s, .Retry { run, text: "again" })
+        take_event(h, mut s, .Text { run, delta: "Hi" })
+        take_event(h, mut s, .Text { run, delta: " there" })
+        assert s.loaded[0].rows.len() == 2 && s.loaded[0].rows[1].text == "Hi there"
+        take_event(h, mut s, .Approval { run, id: "q", rule: "shell:ls", title: "Run it?", detail: "ls" })
+        assert s.asking() is .Some(0)
+        update(h, mut s, .Say(.Allow), mut cmds)
+        assert s.asking().is_none()
+        take_event(h, mut s, .Done { run, ok: true, limit: false })
+        assert s.runs.is_empty() && s.loaded[0].tracks[0].synced == 2
+
+        // Another account has seen nothing yet, so its first turn is told the story so far.
+        assert retell(s.loaded[0], 0, 2).contains("Assistant: Hi there")
+        choose_account(mut s, 2)
+        assert s.loaded[0].model == "claude-opus-5-6"
+        s.field.set("More")
+        update(h, mut s, .Submit, mut cmds)
+        take_event(h, mut s, .Sent { run: s.runs[0].id, json: "{}" })
+        take_event(h, mut s, .Notice { run: s.runs[0].id, text: "Out of credit", error: true })
+        take_event(h, mut s, .Done { run: s.runs[0].id, ok: false, limit: true })
+        // An unanswered request is taken back, and the plan is offered instead.
+        assert s.loaded[0].tracks[1].wires.is_empty() && s.ran_out
+        assert s.fallback() is .Some(0)
+        update(h, mut s, .Again, mut cmds)
+        assert s.runs.len() == 1 && s.loaded[0].rows[s.loaded[0].rows.len() - 1].kind == "user"
+        assert load_thread(h.sys, "t").is_some()
+    }
+}
+
+test "the window draws, and its buttons work" {
+    provide { std.sys.Host, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory } {
+        let h = Hub.open()?
+        defer h.close()
+        let s = sample()
+        s.runs.push(Run { id: 1, thread: "t", account: "openai", lane: 0, began: 0 })
+        s.pending.push(Pending { run: 1, id: "q", title: "Run a command", detail: "rm x" })
+        let w = ui.Scene.open<Msg>(512, 1080.0, 760.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        w.input_with(mut s, .Activate { id: ui.key("root").child("main").child("body").child("dock").child("in").child("ask").child("answers").child("no") }, draw, { mut s, move m, move cmds => {
+            update(h, mut s, m, mut cmds)
+            cmds
+        } })
+        assert s.pending.is_empty()
+        w.input_with(mut s, .Activate { id: ui.key("root").child("side").child("accounts") }, draw, { mut s, move m, move cmds => {
+            update(h, mut s, m, mut cmds)
+            cmds
+        } })
+        assert s.accounts_open
+        let cmds = ui.Cmds.new<Msg>()
+        update(h, mut s, .Open(0), mut cmds)
+        assert !s.accounts_open
+    }
+}
+
+test "typing carries on when an approval appears" {
+    provide { std.sys.Host, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory } {
+        let h = Hub.open()?
+        defer h.close()
+        let s = sample()
+        s.runs.push(Run { id: 1, thread: "t", account: "openai", lane: 0, began: 0 })
+        let w = ui.Scene.open<Msg>(512, 1080.0, 760.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        w.input_with(mut s, .Down { x: 500.0, y: 694.0 }, draw, { mut s, move m, move cmds => {
+            update(h, mut s, m, mut cmds)
+            cmds
+        } })
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert w.focused() == composer_id()
+        s.pending.push(Pending { run: 1, id: "q", title: "Run a command", detail: "rm x" })
+        w.pending = ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert w.focused() == composer_id()
+    }
+}
+
+test "each model gets its own tab, and always allow lasts until removed" {
+    provide { std.sys.Host, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory } {
+        let d = std.test.TempDir.with_prefix("hemoglobin")?
+        defer std.test.TempDir.close_quiet(move d)
+        let h = Hub.open()?
+        defer h.close()
+        h.sys.data = d.path().clone()
+        ui.desktop.CredentialHost.set("Hemoglobin", "openai", "sk-test-key")?
+        let s = sample()
+        let cmds = ui.Cmds.new<Msg>()
+
+        // In an empty tab, the menu under the message box changes the model where it is.
+        update(h, mut s, .PickModel(3), mut cmds)
+        assert s.settings.threads.len() == 1 && s.loaded[0].model == "gpt-6-luna"
+        s.field.set("Hello")
+        update(h, mut s, .Submit, mut cmds)
+        let run = s.runs[0].id
+        take_event(h, mut s, .Approval { run, id: "q", rule: "shell:ls", title: "Run a command", detail: "ls" })
+        take_event(h, mut s, .Approval { run, id: "q2", rule: "shell:ls", title: "Run a command", detail: "ls" })
+        take_event(h, mut s, .Approval { run, id: "q3", rule: "shell:rm x", title: "Run a command", detail: "rm x" })
+        update(h, mut s, .Say(.AllowAlways), mut cmds)
+        assert s.pending.len() == 1 && s.pending[0].id == "q3"
+        update(h, mut s, .Say(.Deny), mut cmds)
+        assert load_settings(h.sys).always[0].rule == "shell:ls"
+        take_event(h, mut s, .Text { run, delta: "Hi" })
+
+        // As saved by a version without tabs.
+        s.settings.threads[0].model = ""
+        // Opened while the first tab works, so the unfinished turn is left out of it.
+        update(h, mut s, .OpenTab { account: 2, model: "claude-opus-5-6" }, mut cmds)
+        assert s.settings.threads.any({ l => l.id == "t" && l.model == "gpt-6-luna" })
+        assert s.settings.threads.len() == 2 && s.current != "t" && s.loaded[s.thread() ?? 9].rows.is_empty()
+        take_event(h, mut s, .Done { run, ok: true, limit: false })
+        let other = s.current.clone()
+        go_to(h.sys, mut s, "t")
+        assert s.current == "t" && s.settings.threads.len() == 2
+        // A finished conversation is carried into the next tab.
+        update(h, mut s, .OpenTab { account: 3, model: "gpt-6.2-sol" }, mut cmds)
+        assert s.tabs("t").len() == 3 && s.loaded[s.thread() ?? 9].rows.len() == 2 && s.home() == "t"
+        assert load_settings(h.sys).threads.len() == 3 && load_thread(h.sys, other).is_some()
+
+        // A tool id used again in a later turn gets its own row.
+        s.field.set("List")
+        update(h, mut s, .Submit, mut cmds)
+        let again = s.runs[0].id
+        take_event(h, mut s, .ToolStart { run: again, id: "call_1", name: "shell", title: "ls", input: "" })
+        take_event(h, mut s, .Done { run: again, ok: true, limit: false })
+        s.field.set("Again")
+        update(h, mut s, .Submit, mut cmds)
+        let last = s.runs[0].id
+        let had = s.loaded[s.thread() ?? 9].rows.len()
+        take_event(h, mut s, .ToolStart { run: last, id: "call_1", name: "shell", title: "ls", input: "" })
+        assert s.loaded[s.thread() ?? 9].rows.len() == had + 1
+
+        update(h, mut s, .Forget(0), mut cmds)
+        assert s.settings.always.is_empty() && load_settings(h.sys).always.is_empty()
+        assert h.control.with({ mut c => c.always.is_empty() })
+    }
+}
+
+fn reply(h: Hub, mut s: App, run: u64, text: str, ok: bool)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, ui.desktop.CredentialHost, ui.desktop.Host }
+{
+    if !text.is_empty() { take_event(h, mut s, .Text { run, delta: text.clone() }) }
+    take_event(h, mut s, .Done { run, ok, limit: false })
+}
+
+test "a lead hands tasks to other models and gets their results" {
+    provide { std.sys.Host, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory } {
+        let d = std.test.TempDir.with_prefix("hemoglobin")?
+        defer std.test.TempDir.close_quiet(move d)
+        let h = Hub.open()?
+        defer h.close()
+        h.sys.data = d.path().clone()
+        for id in ["openai", "anthropic"] { ui.desktop.CredentialHost.set("Hemoglobin", id, "sk-test-key")? }
+        let s = sample()
+        let cmds = ui.Cmds.new<Msg>()
+
+        // Nothing is orchestrated until the user asks for it.
+        s.field.set("Plain")
+        update(h, mut s, .Submit, mut cmds)
+        assert s.crews.is_empty()
+        reply(h, mut s, s.runs[0].id, "Fine", true)
+
+        update(h, mut s, .Lead, mut cmds)
+        update(h, mut s, .PickMode(3), mut cmds)
+        update(h, mut s, .Lend(4), mut cmds)
+        assert lead_brief(s).contains("- anthropic/claude-haiku-5-5: small and fast") && !lead_brief(s).contains("- experiential/")
+        s.field.set("Big job")
+        update(h, mut s, .Submit, mut cmds)
+        assert s.crews.len() == 1 && s.busy("t")
+        let plan = """
+            Splitting this up.
+
+            ```hemoglobin-plan
+            {"tasks":[
+            {"title":"Find","model":"anthropic/claude-haiku-5-5","effort":"low","task":"Find it","after":[]},
+            {"title":"Fix","model":"openai/gpt-6.2-sol","task":"Fix it","after":[1]},
+            {"title":"Odd","model":"nobody/none","task":"x"},
+            {"title":"After odd","model":"openai/gpt-6.2-sol","task":"y","after":[3]},
+            {"title":"Loop","model":"openai/gpt-6.2-sol","task":"z","after":[5]}]}
+            ```
+            """
+        reply(h, mut s, s.runs[0].id, plan, true)
+        // Only the first task can start. It works in its own tab, with the lead's permissions.
+        assert s.runs.len() == 1 && s.runs[0].boss == "t" && s.current == "t"
+        let first = s.runs[0].thread.clone()
+        assert s.loaded[s.find(first) ?? 9].model == "claude-haiku-5-5" && s.loaded[s.find(first) ?? 9].mode == "full"
+        let lead = s.find("t") ?? 9
+        let n = s.loaded[lead].rows.len()
+        assert s.loaded[lead].rows[n - 6].text == "Splitting this up."
+        assert s.loaded[lead].rows[n - 5].status == "running" && s.loaded[lead].rows[n - 4].status == "queued"
+        assert s.loaded[lead].rows[n - 3].status == "failed" && s.loaded[lead].rows[n - 2].text.starts_with("Skipped")
+        assert s.tabs("t").len() == 2
+
+        // A helper's question shows in the lead's tab, and new messages wait for the lead.
+        take_event(h, mut s, .Approval { run: s.runs[0].id, id: "q", rule: "", title: "Run a command", detail: "ls" })
+        assert s.asking() is .Some(0)
+        update(h, mut s, .Say(.Allow), mut cmds)
+        s.field.set("Also check docs")
+        update(h, mut s, .Submit, mut cmds)
+        assert s.runs.len() == 1 && s.crews[0].notes.len() == 1
+
+        reply(h, mut s, s.runs[0].id, "Found it", true)
+        assert s.loaded[s.find(first) ?? 0].mode != "full" || s.find(first).is_none()
+        assert s.runs.len() == 1 && s.runs[0].thread != first && s.crews[0].tasks[0].result == "Found it"
+        reply(h, mut s, s.runs[0].id, "Fixed it", true)
+        // The task that waits for itself is given up, and the lead takes over again.
+        assert s.runs.len() == 1 && s.runs[0].thread == "t" && s.crews[0].tasks[4].stage == .Failed && s.crews[0].notes.is_empty()
+
+        // A second plan reuses the helper's tab, and Stop ends all of it.
+        let more = """
+            ```hemoglobin-plan
+            {"tasks":[{"title":"Again","model":"anthropic/claude-haiku-5-5","task":"Once more"}]}
+            ```
+            """
+        reply(h, mut s, s.runs[0].id, more, true)
+        assert s.runs.len() == 1 && s.runs[0].thread == first && s.tabs("t").len() == 3
+        let last = s.runs[0].id
+        update(h, mut s, .Stop, mut cmds)
+        assert s.crews.is_empty() && h.stopped(last)
+        reply(h, mut s, last, "", true)
+        assert s.runs.is_empty() && !s.busy("t") && s.settings.threads[0].id == "t"
+
+        // An answer without a plan ends the job.
+        s.field.set("Small thing")
+        update(h, mut s, .Submit, mut cmds)
+        reply(h, mut s, s.runs[0].id, "Did it myself", true)
+        assert s.crews.is_empty() && s.runs.is_empty()
+    }
+}
+
+test "empty threads can be left, reopened and moved out of a folder" {
+    provide { std.sys.Host, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory } {
+        let d = std.test.TempDir.with_prefix("hemoglobin")?
+        defer std.test.TempDir.close_quiet(move d)
+        let h = Hub.open()?
+        defer h.close()
+        h.sys.data = std.path.join(d.path(), "Hemoglobin")
+        prepare(h.sys)
+        let s = sample()
+        s.loose = h.sys.loose()
+        s.settings.cwd = "/tmp"
+        let cmds = ui.Cmds.new<Msg>()
+
+        // The first thread has no messages, so it has no file. Going back keeps the choices in it.
+        s.loaded[0].mode = "ask"
+        update(h, mut s, .NewThread, mut cmds)
+        let second = s.current.clone()
+        assert second != "t" && s.settings.threads.len() == 2
+        update(h, mut s, .Open(1), mut cmds)
+        assert s.current == "t" && s.note.is_empty()
+        assert s.loaded[s.thread() ?? 0].mode == "ask"
+
+        // The second one moves out of its folder and stays that way after a restart.
+        update(h, mut s, .Open(0), mut cmds)
+        update(h, mut s, .NoFolder, mut cmds)
+        assert s.current == second && s.settings.threads.len() == 2
+        assert s.folder_name(s.loaded[s.thread() ?? 0].cwd) == "No folder"
+        assert std.sys.Fs.exists(s.loose)?
+        let again = App.start(h.sys)
+        assert again.current == second && again.loaded[0].cwd == again.loose
+        update(h, mut again, .Open(1), mut cmds)
+        assert again.current == "t" && again.note.is_empty()
+
+        // A thread that had messages but lost its file is reported, not shown as empty.
+        again.settings.threads[0].updated = 5
+        again.loaded.retain({ t => t.id != second })
+        update(h, mut again, .Open(0), mut cmds)
+        assert again.current == "t" && !again.note.is_empty()
+    }
+}
+
+test "plus always opens a tab, and any tab can be closed" {
+    provide { std.sys.Host, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory } {
+        let d = std.test.TempDir.with_prefix("hemoglobin")?
+        defer std.test.TempDir.close_quiet(move d)
+        let h = Hub.open()?
+        defer h.close()
+        h.sys.data = std.path.join(d.path(), "Hemoglobin")
+        h.sys.home = d.path().clone()
+        std.sys.Fs.make_dir_all(std.path.join(d.path(), ".Trash"))?
+        prepare(h.sys)
+        ui.desktop.CredentialHost.set("Hemoglobin", "openai", "sk-test-key")?
+        let s = sample()
+        s.loose = h.sys.loose()
+        relabel(mut s, 0)
+        let cmds = ui.Cmds.new<Msg>()
+
+        // From an empty tab, plus leaves that tab alone, even for the model already in use.
+        update(h, mut s, .OpenTab { account: 2, model: "claude-opus-5-6" }, mut cmds)
+        let opus = s.current.clone()
+        assert s.tabs("t").len() == 2 && opus != "t"
+        update(h, mut s, .OpenTab { account: 3, model: "gpt-6.2-sol" }, mut cmds)
+        let twin = s.current.clone()
+        assert s.tabs("t").len() == 3 && tab_name(s, 0) == "gpt-6.2-sol (2)"
+        // All the empty tabs change folder together.
+        update(h, mut s, .NoFolder, mut cmds)
+        assert s.settings.threads.len() == 3 && s.settings.threads.all({ l => l.cwd == s.loose })
+        assert s.loaded.len() == 3 && s.loaded.all({ t => t.cwd == s.loose })
+
+        // Closing a tab in the background leaves the open one showing.
+        update(h, mut s, .CloseTab(opus.clone()), mut cmds)
+        assert s.current == twin && s.tabs("t").len() == 2 && s.find(opus).is_none()
+        // A working tab has to be stopped first.
+        s.field.set("Hello")
+        update(h, mut s, .Submit, mut cmds)
+        update(h, mut s, .CloseTab(twin.clone()), mut cmds)
+        assert s.tabs("t").len() == 2
+        let run = s.runs[0].id
+        take_event(h, mut s, .Text { run, delta: "Hi" })
+        take_event(h, mut s, .Done { run, ok: true, limit: false })
+        // Once one tab has messages, choosing another folder starts a new thread.
+        go_to(h.sys, mut s, "t")
+        use_folder(h.sys, mut s, "/tmp")
+        assert s.home() != "t" && s.settings.threads.len() == 3
+        let extra = s.current.clone()
+        update(h, mut s, .CloseTab(extra), mut cmds)
+        assert s.settings.threads.len() == 2 && s.current.is_empty()
+
+        // Closing the last tab keeps the conversation in the list.
+        go_to(h.sys, mut s, "t")
+        update(h, mut s, .CloseTab("t"), mut cmds)
+        assert s.current == twin && s.settings.threads.len() == 1
+        update(h, mut s, .CloseTab(twin.clone()), mut cmds)
+        assert s.current.is_empty() && s.settings.threads.len() == 1 && s.settings.threads[0].title == "Hello"
+        update(h, mut s, .Open(0), mut cmds)
+        assert s.current == twin && s.loaded[0].rows.len() == 2
+    }
+}
+
+test "a deleted thread can be brought back until another goes, then moves to the Trash" {
+    provide { std.sys.Host, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory } {
+        let d = std.test.TempDir.with_prefix("hemoglobin")?
+        defer std.test.TempDir.close_quiet(move d)
+        let h = Hub.open()?
+        defer h.close()
+        h.sys.home = d.path().clone()
+        h.sys.data = std.path.join(d.path(), "data")
+        let bin = std.path.join(d.path(), ".Trash")
+        std.sys.Fs.make_dir_all(bin)?
+        let s = App.start(h.sys)
+        let cmds = ui.Cmds.new<Msg>()
+        for (id, group) in [("t1", ""), ("t2", ""), ("t3", "t2"), ("t4", "")] {
+            assert save_thread(h.sys, Thread { id: id.clone(), cwd: "/w", account: "openai", title: id.clone(), rows: [row("user", "hello $id")] })
+            s.settings.threads.push(Listing { id: id.clone(), title: id.clone(), cwd: "/w", updated: 1, group: group.clone(), account: "openai", model: "gpt-6.2-sol" })
+        }
+        update(h, mut s, .Open(0), mut cmds)
+        assert s.current == "t1"
+
+        // Another thread is deleted from the list, with both its tabs, and the open one stays.
+        update(h, mut s, .DropThread("t2"), mut cmds)
+        assert s.settings.threads.len() == 2 && s.current == "t1" && s.gone.len() == 2
+        assert load_thread(h.sys, "t2").is_none() && load_settings(h.sys).threads.len() == 2
+        update(h, mut s, .Undelete, mut cmds)
+        assert s.settings.threads.len() == 4 && s.settings.threads[1].id == "t2" && s.settings.threads[2].id == "t3" && s.gone.is_empty()
+        assert s.current == "t2" && load_thread(h.sys, "t3").is_some() && load_settings(h.sys).threads.len() == 4
+
+        // A working thread is left alone.
+        s.runs.push(Run { id: 9, thread: "t4", account: "openai", lane: 0, began: 0 })
+        update(h, mut s, .DropThread("t4"), mut cmds)
+        assert s.settings.threads.len() == 4
+        s.runs = []
+
+        // Deleting the open one closes it. The one before goes to the Trash for good, and the last at the next start.
+        update(h, mut s, .DropThread("t2"), mut cmds)
+        assert s.current.is_empty() && s.gone.len() == 2
+        update(h, mut s, .DropThread("t1"), mut cmds)
+        assert std.sys.Fs.exists(std.path.join(bin, "Hemoglobin t2.json"))? && std.sys.Fs.exists(std.path.join(bin, "Hemoglobin t3.json"))? && s.gone.len() == 1
+        let again = App.start(h.sys)
+        assert again.settings.threads.len() == 1 && again.current == "t4" && again.gone.is_empty() && std.sys.Fs.exists(std.path.join(bin, "Hemoglobin t1.json"))?
+
+        // If the Trash refuses it, the file stays for next time.
+        std.sys.Fs.remove_tree(bin)?
+        update(h, mut again, .DropThread("t4"), mut cmds)
+        let last = App.start(h.sys)
+        assert last.settings.threads.is_empty() && std.sys.Fs.exists(std.path.join(h.sys.data, "deleted/t4.json"))?
+    }
+}
+
+test "a request that Read only held back offers the way on" {
+    let refused = Row { kind: "tool", title: "ssh box", status: "failed", text: "$READ_ONLY, so commands have no network." }
+    let t = Thread { id: "t", cwd: "/", account: "a", mode: "read-only", rows: [row("user", "look"), refused.clone(), row("assistant", "I could not")] }
+    assert held_back(t)
+    t.mode = "workspace"
+    assert !held_back(t)
+    t.mode = "read-only"
+    t.rows.push(row("user", "never mind"))
+    assert !held_back(t)
+}

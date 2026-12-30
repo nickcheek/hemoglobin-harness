@@ -1,0 +1,56 @@
+/// The background workers. Each takes jobs from its own lane until the app quits.
+namespace hemoglobin
+
+pub fn worker(h: Hub, lane: u64)
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs, std.sys.Process }
+{
+    let warm: Option<Warm> = .None
+    let states: Map<str, str> = Map.new()
+    while (try h.lanes[lane].recv()) is .Ok(work) {
+        match move work {
+            .Turn(job) => {
+                warm = match job.account.backend {
+                    .ClaudePlan => run_claude_turn(h, job, move warm)
+                    .ChatGptPlan => run_codex_turn(h, job, move warm)
+                    _ => {
+                        run_api_turn(h, job)
+                        move warm
+                    }
+                }
+            }
+            .ListModels { account, key } => list_api_models(h, account, key)
+            .CheckSignIn(a) => check_plan(h, a)
+            .SignIn(a) => sign_in(h, a)
+            .Save { run, thread, turn, cwd } => {
+                let tree = save_files(h.sys, cwd)
+                let slow = !h.control.with({ mut c => c.saving.contains(run) })
+                h.control.with { mut c => c.saving.retain({ r => r != run }) }
+                states.insert(turn.clone(), tree.clone())
+                h.emit(.Saved { thread, turn, tree, slow })
+            }
+            .Compare { base, thread, turn, cwd } => {
+                let kept = states.remove(turn) ?? ""
+                let from = if base.is_empty() { kept } else { base }
+                let changes: Option<Vec<Change>> = if from.is_empty() { .None } else { compare(h.sys, cwd, from, save_files(h.sys, cwd)) }
+                h.emit(.Compared { thread, turn, changes })
+                if !from.is_empty() { clear_old(h.sys, cwd) }
+            }
+            .CopyProject { thread, cwd, tree } => {
+                let (at, why) = copy_project(h.sys, cwd, tree, thread)
+                h.emit(.Copied { thread, cwd: at, why })
+            }
+            .Gather { id, question, roots } => {
+                let sources = gather(h.sys, id, roots)
+                let names: Vec<str> = []
+                for x in sources { if x.read { names.push(x.name.clone()) } }
+                let (links, whole) = find_links(h.sys, std.path.join(gathered_dir(h.sys), id), names, wanted_words(question, names))
+                h.emit(.Gathered { id, sources, links, whole })
+            }
+            .ClearGathered { id } => clear_gathered(h.sys, id)
+        }
+    }
+    match move warm {
+        .Some(w) => w.stop()
+        .None => {}
+    }
+}

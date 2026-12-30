@@ -1,0 +1,136 @@
+namespace hemoglobin
+
+test "names are matched across the ways languages spell them" {
+    for n in ["deviceSettings", "device_settings", "DEVICE_SETTINGS", "DeviceSetting", "device-settings"] { assert common_name(n) == "device setting" }
+    assert common_name("HTTPServer2") == "http server2" && common_name("_x") == "x"
+    assert common_path("/devices/:id/settings") == "/devices/*/settings" && common_path("/devices/$${id}/settings?full=1") == "/devices/*/settings"
+    assert common_path("/Devices/{deviceId}/settings") == "/devices/*/settings" && common_path("/devices/42/settings") == "/devices/*/settings"
+    assert common_path("/").is_empty() && common_path("//x").is_empty() && common_path("/a b").is_empty() && common_path("/:id").is_empty()
+    let words = wanted_words("If I change how device settings are stored in Connect, what else could break?", ["connect-api", "connect-web"])
+    assert words.len() == 2 && words.contains("devic") && words.contains("setting")
+    assert wanted_words("What if Connect changes?", ["connect"]).len() == 1
+    assert area_of("db/migrations/001.sql") == "schema" && area_of("src/routes/devices.ts") == "api" && area_of("workers/sync.py") == "job" && area_of("src/Panel.tsx") == "frontend" && area_of("src/Panel.test.tsx") == "test"
+}
+
+test "a quote is found where it is, however it is spaced" {
+    let text = "a\n  const x = load(id)\nb\nconst x = load(id)\n"
+    assert find_quote(text, "const x =   load(id)", 5) == 4 && find_quote(text, "const x = load(id)", 1) == 2
+    assert find_quote(text, "const y = load(id)", 2) == 0 && find_quote(text, "", 2) == 0 && find_quote(text, "b", 2) == 0
+}
+
+test "only allowed files are gathered, links are found, and the report is checked" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("hemoglobin")?
+        defer std.test.TempDir.close_quiet(move d)
+        let m = Machine { data: std.path.join(d.path(), "data"), ..Machine.read() }
+        let p = real_path(m, "/", std.path.join(d.path(), "work"))
+        for (file, text) in [
+            ("api/db/migrations/001.sql", "create table device_settings (\n  device_id text,\n  body jsonb\n);\n")
+            ("api/src/routes.ts", "app.get('/devices/:id/settings', loadDeviceSettings)\n")
+            ("api/.gitignore", "local.txt\n")
+            ("api/local.txt", "device_settings\n")
+            ("api/.env", "DEVICE_SETTINGS_KEY=abc\n")
+            ("web/src/Panel.tsx", "const r = await fetch(`/devices/$${id}/settings`)\nconst deviceSettings = await r.json()\n")
+            ("private/notes.txt", "device_settings here too\n")
+        ] {
+            let at = std.path.join(p, file)
+            std.sys.Fs.make_dir_all(std.path.parent(at) ?? "/")?
+            std.sys.Fs.write_atomic(at, text)?
+        }
+        assert run_plain(m, ["/usr/bin/git", "-C", std.path.join(p, "api"), "init", "-q"], 10) is .Some((true, _))
+        std.sys.Fs.symlink(std.path.join(p, "private"), std.path.join(p, "web/way-out"))?
+        let sources = gather(m, "r1", [std.path.join(p, "api"), std.path.join(p, "web"), std.path.join(p, "missing"), m.home.clone()])
+        assert sources.len() == 4 && sources[0].read && sources[1].read && !sources[2].read && !sources[3].read
+        let base = std.path.join(gathered_dir(m), "r1")
+        assert is_gathered(m, base) && !is_gathered(m, p)
+        for gone in ["api/local.txt", "api/.env", "api/.git", "web/way-out", "private"] { assert !(std.sys.Fs.exists(std.path.join(base, gone)) ?? false) }
+
+        let (links, whole) = find_links(m, base, ["api", "web"], ["devic", "setting"])
+        assert whole
+        let name = links.any({ l => l.name == "device setting" && l.projects().len() == 2 })
+        let path = links.any({ l => l.name == "/devices/*/settings" && l.projects().len() == 2 })
+        assert name && path && links[0].projects().len() == 2
+
+        let r = Impact { id: "r1", question: "q", when: 1_700_000_000_000, sources: sources.clone(), links: links.clone() }
+        let block = r#"{"level":"high","summary":"Two places.","hits":[
+            {"project":"web","file":"web/src/Panel.tsx","line":9,"quote":"const deviceSettings = await r.json()","area":"frontend","what":"The panel reads the old shape.","sure":"certain"},
+            {"project":"api","file":"src/routes.ts","line":1,"quote":"app.post('/made-up')","what":"Made up.","sure":"certain"},
+            {"project":"api","file":"../../../work/private/notes.txt","line":1,"quote":"device_settings here too","what":"Outside.","sure":"certain"}],"safe":["x"],"order":["First"]}"#
+        assert read_impact(m, base, mut r, block) && r.hits.len() == 3
+        assert r.hits[0].checked && r.hits[0].line == 2 && r.hits[0].file == "src/Panel.tsx" && r.hits[0].sure == "certain"
+        // What cannot be found in the files is never called certain.
+        assert !r.hits[1].checked && r.hits[1].sure == "possible" && !r.hits[2].checked
+        assert r.missed.len() == 1 && r.missed[0].file == "db/migrations/001.sql"
+        assert r.told().contains("not found in the file") && r.brief().contains("2023-11-14") && !read_impact(m, base, mut r, "nonsense")
+
+        assert save_impact(m, r) && load_impacts(m).len() == 1
+        assert save_allowed(m, [p.clone()]) && load_allowed(m).len() == 1 && load_impacts(m).len() == 1
+        clear_gathered(m, "../work")
+        clear_gathered(m, "r1")
+        assert !(std.sys.Fs.exists(base) ?? true) && (std.sys.Fs.exists(std.path.join(p, "private/notes.txt")) ?? false)
+        drop_impact(m, "r1")
+        assert load_impacts(m).is_empty()
+    }
+}
+
+test "a study runs closed, saves its report, travels with a message, and can be stopped" {
+    provide { std.sys.Host, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory } {
+        let d = std.test.TempDir.with_prefix("hemoglobin")?
+        defer std.test.TempDir.close_quiet(move d)
+        let h = Hub.open()?
+        defer h.close()
+        h.sys.data = std.path.join(d.path(), "data")
+        ui.desktop.CredentialHost.set("Hemoglobin", "openai", "sk-test-key")?
+        let s = sample()
+        let cmds = ui.Cmds.new<Msg>()
+        let root = std.path.join(d.path(), "web")
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.write_atomic(std.path.join(root, "a.ts"), "const deviceSettings = 1\n")?
+
+        // Nothing starts until a project is allowed.
+        update(h, mut s, .Impact(.Open(true)), mut cmds)
+        s.impact.field.set("What if device settings change?")
+        update(h, mut s, .Impact(.Ask), mut cmds)
+        assert s.impact.study.is_none() && s.note.contains("at least one project")
+
+        for stopped in [true, false] {
+            s.impact.known = [root.clone()]
+            s.impact.allowed = [root.clone()]
+            s.impact.field.set("What if device settings change?")
+            update(h, mut s, .Impact(.Ask), mut cmds)
+            assert s.impact.study.is_some()
+            let id = if s.impact.study is .Some(x) { x.id.clone() } else { "" }
+            let sources = gather(h.sys, id, [root.clone()])
+            let runs = s.runs.len()
+            take_event(h, mut s, .Gathered { id: id.clone(), sources: sources.clone(), links: [], whole: true })
+            assert s.runs.len() == runs + 1
+            let run = s.runs[runs].id
+            let at = s.find("impact $id") ?? 99
+            assert draft_job(h.sys, s.settings, s.loaded[at], "x").closed && is_hidden(s.runs[runs].boss)
+            if stopped {
+                update(h, mut s, .Impact(.Stop), mut cmds)
+                assert h.stopped(run)
+                reply(h, mut s, run, "", false)
+                assert s.note == "Stopped. No report was made." && s.impact.list.is_empty() && s.impact.field.value.contains("device")
+            } else {
+                let block = "Done.\n\n```hemoglobin-impact\n{\"level\":\"low\",\"summary\":\"One place.\",\"hits\":[{\"project\":\"web\",\"file\":\"a.ts\",\"line\":1,\"quote\":\"const deviceSettings = 1\",\"what\":\"Breaks.\",\"sure\":\"likely\"}]}\n```"
+                reply(h, mut s, run, block, true)
+                assert s.impact.list.len() == 1 && s.impact.list[0].hits[0].checked && load_impacts(h.sys).len() == 1
+            }
+            assert s.impact.study.is_none() && s.find("impact $id").is_none()
+        }
+
+        // The report goes with one message only, and is not shown as the user's words.
+        update(h, mut s, .Impact(.Use(s.impact.list[0].id.clone())), mut cmds)
+        s.field.set("Plan it")
+        update(h, mut s, .Submit, mut cmds)
+        let t = s.thread() ?? 0
+        let said = ""
+        let read = ""
+        for r in s.loaded[t].rows { if r.kind == "user" {
+            said = r.text.clone()
+            read = r.read.clone()
+        } }
+        assert said == "Plan it" && read.contains("<impact report>") && s.impact.brief.is_empty()
+    }
+}

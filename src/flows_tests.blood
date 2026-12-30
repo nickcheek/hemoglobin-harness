@@ -1,0 +1,96 @@
+namespace hemoglobin
+
+fn asked(turn: str, text: str, acts: Vec<str>) -> Ask { Ask { turn: turn.clone(), thread: "t", root: "/p", text: text.clone(), acts: acts.clone() } }
+
+test "the same kind of request is recognised in other words, and others are not" {
+    assert alike("Write release notes for version 1.4", "write the release notes for version 1.5 please")
+    assert alike("Update the changelog and bump the version", "bump version, updating the changelog")
+    assert !alike("Write release notes for version 1.4", "Why is the login page slow?")
+    assert !alike("Fix the login test", "Fix the payment form")
+    assert !alike("yes", "yes") && !alike("continue please", "continue")
+    // What was done helps when the words differ more.
+    let acts: Vec<str> = ["git log", "edit .md", "npm version"]
+    let (a, b) = (asked("1", "Prepare release 1.4 for customers tomorrow morning", acts), asked("2", "Release 1.5: prepare everything, tag included, changelog too", acts))
+    assert !alike(a.text, b.text) && same_task(a, b)
+    assert !same_task(a, asked("3", "Release 1.5: prepare everything, tag included, changelog too", []))
+}
+
+test "a draft waits for approval, and a change keeps the version before" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("hemoglobin")?
+        defer std.test.TempDir.close_quiet(move d)
+        let m = Machine { data: d.path().clone(), ..Machine.read() }
+        let s = App.start(m)
+        let job = Drafting { thread: "d", flow: "", root: "/p", examples: ["Write release notes for version 1.4"] }
+        let id = take_draft(mut s, job, r#"{"name":"Release Notes!","when":"Before a release","steps":["Read the log\nsince the last tag.","","Set password=hunter2","Write it."],"why":"x"}"#, "m") ?? ""
+        assert s.flows.list.len() == 1 && s.flows.list[0].name == "release-notes" && s.flows.list[0].offered.len() == 2 && s.flows.list[0].offered[0] == "Read the log since the last tag."
+        // Until it is approved it cannot be used.
+        assert s.to_review() == 1 && s.called("/release-notes 1.5", "/p").is_none() && s.suited("Write release notes for version 1.6", "/p").is_none()
+        s.flows.list[0].adopt(s.flows.list[0].offered.clone(), 1)
+        s.flows.list[0].offered = []
+        assert s.called("/release-notes 1.5", "/p/sub").is_some() && s.called("/release-notes 1.5", "/px").is_none() && s.called("/release-note 1.5", "/p").is_none()
+        assert s.suited("Write release notes for version 1.6", "/p").is_some()
+        assert s.flows.list[0].told().contains("1. Read the log") && s.flows.list[0].told().contains("2. Write it.")
+
+        let better = Drafting { thread: "d", flow: id.clone(), root: "", examples: [] }
+        assert take_draft(mut s, better, r#"{"steps":["Read the log since the last tag.","Write it."]}"#, "m").is_none()
+        assert take_draft(mut s, better, r#"{"steps":["Write it."]}"#, "m").is_some() && s.flows.list[0].steps.len() == 2
+        s.flows.list[0].adopt(s.flows.list[0].offered.clone(), 2)
+        assert s.flows.list[0].rev == 2 && s.flows.list[0].past.len() == 1 && s.flows.list[0].past[0].steps.len() == 2 && s.flows.list[0].root == "/p"
+        // A workflow deleted while it was being improved does not come back.
+        assert take_draft(mut s, Drafting { thread: "d", flow: "gone", root: "", examples: [] }, r#"{"steps":["x"]}"#, "m").is_none()
+
+        save_flows(m, mut s)
+        assert load_flows(m).list[0].rev == 2
+        std.sys.Fs.write_atomic(std.path.join(m.data, "workflows.json"), "{broken")?
+        assert load_flows(m).list.is_empty() && std.sys.Fs.exists(std.path.join(m.data, "workflows.json.damaged"))?
+    }
+}
+
+test "the third request alike brings an offer, unless the user said no" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("hemoglobin")?
+        defer std.test.TempDir.close_quiet(move d)
+        let m = Machine { data: d.path().clone(), ..Machine.read() }
+        let s = App.start(m)
+        s.loaded.push(Thread { id: "t1", cwd: "/p", account: "a" })
+        s.current = "t1"
+        let t = s.loaded.len() - 1
+        for n in 1..4 {
+            s.loaded[t].turns.push(Turn { id: "$n", end: "ok" })
+            s.loaded[t].rows.push(Row { mark: "$n", ..row("user", "Write release notes for version 1.$n") })
+            s.loaded[t].rows.push(row("assistant", "Done"))
+            notice(m, mut s, t, "$n")
+            // Being told twice about one turn does not count twice.
+            notice(m, mut s, t, "$n")
+            assert s.offers.len() == (if n == 3 { 1 } else { 0 })
+        }
+        assert s.offers[0].times == 3 && s.offers[0].flow.is_empty()
+        s.flows.hushed.push("Write release notes for version 1.1")
+        notice(m, mut s, t, "3")
+        assert s.offers.is_empty()
+
+        // Neither is one the user made and then threw away.
+        s.flows.hushed = []
+        s.flows.list.push(Flow { id: "w0", name: "old", steps: ["x"], examples: ["Write release notes for version 1.2"] })
+        put_away(mut s, 0)
+        notice(m, mut s, t, "3")
+        assert s.offers.is_empty() && s.flows.list.is_empty() && s.shelf.gone.is_some()
+
+        // A correction right after a workflow ran offers to improve it.
+        s.flows.list.push(Flow { id: "w1", name: "notes", steps: ["Write it."] })
+        s.loaded[t].turns[2].flow = "w1"
+        s.loaded[t].turns.push(Turn { id: "4", end: "ok" })
+        s.loaded[t].rows.push(Row { mark: "4", ..row("user", "You forgot the dates, always include them") })
+        notice(m, mut s, t, "3")
+        assert s.offers.is_empty() && s.flows.list[0].uses == 1
+        notice(m, mut s, t, "4")
+        assert s.offers.len() == 1 && s.offers[0].flow == "w1" && s.offers[0].from.len() == 2
+    }
+}
+
+test "a model that joins later is told the workflow too" {
+    let f = Flow { id: "w1", name: "notes", steps: ["Write it."] }
+    let r = Row { name: "w1", read: f.told(), ..row("user", "/notes 1.5") }
+    assert retold_text(r).starts_with("<workflow name=\"notes\">") && retold_text(r).ends_with("/notes 1.5")
+}

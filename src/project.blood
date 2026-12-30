@@ -1,0 +1,363 @@
+/// The page for one project: what is remembered about it, and what agents may do in it.
+namespace hemoglobin
+
+pub enum PageMsg {
+    Open(bool)
+    /// Shows or hides the list of projects.
+    Choose
+    Pick(u64)
+    Rules(bool)
+    /// Starts editing a note by its id, or a new one with `new:` and its kind. Empty stops.
+    Edit(str)
+    Type(ui.FieldChange)
+    Keep
+    Pin(str)
+    Drop(str)
+    Undo
+    Learning
+    /// Starts a thread that asks a model to study the project.
+    Study
+    Say { i: u64, say: str }
+    Command { i: u64, say: str }
+    AddCommand
+    DropCommand(u64)
+    Usual
+}
+
+pub struct Page {
+    pub open: bool = false
+    pub rules: bool = false
+    pub choosing: bool = false
+    /// The projects on offer. The first, empty, is what is known about the user.
+    pub roots: Vec<str> = []
+    pub editing: str = ""
+    pub field: ui.TextField = ui.TextField {}
+    pub gone: Option<Note> = .None
+}
+
+/// The rules shown on the page, made if the project has none yet.
+fn page_rules(mut s: App) -> u64 {
+    for i in 0..s.settings.rules.len() { if s.settings.rules[i].root == s.book.root { return i } }
+    s.settings.rules.push(Rules { root: s.book.root.clone() })
+    s.settings.rules.len() - 1
+}
+
+pub fn App.shown_rules(s: App) -> Rules {
+    for r in s.settings.rules { if r.root == s.book.root { return r.clone() } }
+    Rules { root: s.book.root.clone() }
+}
+
+const STUDY: str = "Study this project and fill in its memory. Read the main files, the database schema or migrations, the tests and the recent git history. Then record what a new developer would need: how it is built, how the tables relate, the conventions, the decisions you can see reasons for, bugs fixed before, technical debt, and links to other repositories. Do not change any files. Finish with a short summary."
+
+pub fn on_page(m: Machine, mut s: App, move msg: PageMsg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    let note_id = s.page.editing.clone()
+    match move msg {
+        .Open(on) => {
+            s.page = Page { open: on }
+            if !on { return cmds.focus(composer_id()) }
+            s.accounts_open = false
+            s.impact.open = false
+            s.shelf.open = false
+            s.probe.open = false
+            s.look.open = false
+            let roots: Vec<str> = [""]
+            if s.thread() is .Some(t) {
+                let here = project_root(m, s.loaded[t].cwd)
+                roots.push(here)
+            }
+            for l in s.settings.threads {
+                let r = project_root(m, l.cwd)
+                if !roots.contains(r) { roots.push(r) }
+            }
+            for r in known_books(m) { if !roots.contains(r) { roots.push(r.clone()) } }
+            for r in s.settings.rules { if !r.root.is_empty() && !r.is_empty() && !roots.contains(r.root) { roots.push(r.root.clone()) } }
+            s.book = load_book(m, roots[if s.thread().is_some() { 1 } else { 0 }])
+            s.page.roots = move roots
+            return
+        }
+        .Choose => {
+            s.page.choosing = !s.page.choosing
+            return
+        }
+        .Pick(i) => {
+            s.book = load_book(m, s.page.roots[i])
+            s.page.choosing = false
+            s.page.editing = ""
+            s.page.gone = .None
+            if s.book.root.is_empty() { s.page.rules = false }
+            return
+        }
+        .Rules(on) => {
+            s.page.rules = on
+            s.page.editing = ""
+            s.page.field.set("")
+            return
+        }
+        .Edit(id) => {
+            let text = ""
+            for n in s.book.notes { if n.id == id { text = n.text.clone() } }
+            s.page.field.set(text)
+            s.page.editing = id.clone()
+            if id.is_empty() { return }
+            let group = if id.starts_with("new:") { id[4..].clone() } else { "" }
+            for n in s.book.notes { if n.id == id { group = n.kind.clone() } }
+            let card = ui.key("root").child("main").child("body").child("project").child("in").child(group)
+            return cmds.focus((if id.starts_with("new:") { card } else { card.child(id) }).child("editor").child("text"))
+        }
+        .Type(change) => {
+            let _ = s.page.field.apply_change(change)
+            return
+        }
+        .Study => {
+            let cwd = s.book.root.clone()
+            s.page = Page {}
+            use_folder(m, mut s, cwd)
+            s.above = ""
+            s.field.set(STUDY)
+            return cmds.focus(composer_id())
+        }
+        .Say { i, say } => {
+            let at = page_rules(mut s)
+            s.settings.rules[at].set_word(i, say)
+            s.settings.rules[at].rev += 1
+        }
+        .Command { i, say } => {
+            let at = page_rules(mut s)
+            if i < s.settings.rules[at].commands.len() { s.settings.rules[at].commands[i].say = say }
+            s.settings.rules[at].rev += 1
+        }
+        .AddCommand => {
+            let what = s.page.field.value.trim().clone()
+            if rule_words(what).is_empty() { return }
+            let at = page_rules(mut s)
+            if !s.settings.rules[at].commands.any({ c => c.what == what }) { s.settings.rules[at].commands.push(CommandRule { what, say: "ask" }) }
+            s.settings.rules[at].rev += 1
+            s.page.field.set("")
+        }
+        .DropCommand(i) => {
+            let at = page_rules(mut s)
+            if i < s.settings.rules[at].commands.len() { let _ = try s.settings.rules[at].commands.remove(i) }
+            s.settings.rules[at].rev += 1
+        }
+        .Usual => {
+            let at = page_rules(mut s)
+            for (what, say) in [("git push", "ask"), ("ssh", "deny"), ("scp", "deny"), ("rsync", "ask"), ("systemctl", "deny"), ("kubectl", "deny"), ("sudo", "deny")] {
+                if !s.settings.rules[at].commands.any({ c => c.what == what }) { s.settings.rules[at].commands.push(CommandRule { what: what.clone(), say: say.clone() }) }
+            }
+            s.settings.rules[at].rev += 1
+        }
+        .Keep => {
+            let text = tidy(s.page.field.value)
+            change_book(m, mut s, { mut b =>
+                if note_id.starts_with("new:") { let _ = b.put(note_id[4..].clone(), text, "", now_ms()) } else if !text.is_empty() {
+                    for n in mut b.notes { if n.id == note_id && n.text != text {
+                        n.text = text.clone()
+                        n.by = ""
+                        n.when = now_ms()
+                    } }
+                }
+            })
+            s.page.editing = ""
+            s.page.field.set("")
+            return
+        }
+        .Pin(id) => return change_book(m, mut s, { mut b => for n in mut b.notes { if n.id == id { n.pinned = !n.pinned } } })
+        .Drop(id) => {
+            for n in s.book.notes { if n.id == id { s.page.gone = .Some(n.clone()) } }
+            return change_book(m, mut s, { mut b => b.notes.retain({ n => n.id != id }) })
+        }
+        .Undo => {
+            if s.page.gone is .Some(n) { change_book(m, mut s, { mut b => if !b.notes.any({ x => x.id == n.id }) { b.notes.push(n.clone()) } }) }
+            s.page.gone = .None
+            return
+        }
+        .Learning => return change_book(m, mut s, { mut b => b.learn = !b.learn })
+    }
+    if !save_settings(m, s.settings) { s.note = "Could not save the rules. Check free disk space." }
+}
+
+/// Changes the open project's notes as they are on disk now, since a model may have added some.
+fn change_book(m: Machine, mut s: App, edit: (mut Book) -> ()) needs { std.sys.Fs } {
+    let b = load_book(m, s.book.root)
+    edit(mut b)
+    if !save_book(m, mut b) { s.note = "Could not save memory. Check free disk space." }
+    s.book = b
+}
+
+fn root_name(s: App, root: str) -> str { if root.is_empty() { "About you" } else { s.folder_name(root) } }
+
+/// One of a few choices side by side.
+fn segment(mut v: ui.View<Msg>, key: str, label: str, on: bool, color: ui.Color, move msg: Msg) {
+    let k = ink()
+    let st = v.style(ui.Style {
+        bg: .Some(if on { k.picked } else { ui.Color.clear() }), hover_bg: .Some(k.wash), radius: 7.0, color: .Some(if on { color } else { k.faint })
+        font: ui.Font.sized(12.5, ui.FACE_MEDIUM), pad: ui.Insets.xy(9.0, 5.0)
+    })
+    v.button_box(key, label, .Hug, .Hug, st, msg)
+    v.describe_label(if on { "$label, chosen" } else { label })
+}
+
+fn say_color(say: str) -> ui.Color {
+    let k = ink()
+    match say { "allow" => k.good, "ask" => k.accent, "deny" => k.bad, _ => k.text }
+}
+
+pub fn project_page(s: App, mut v: ui.View<Msg>) {
+    let k = ink()
+    let wide = std.num.min(700.0, v.width() - SIDE - 56.0)
+    let page = v.style(ui.Style { pad: ui.Insets { left: (v.width() - SIDE - wide) / 2.0, top: 52.0, right: 0.0, bottom: 40.0 } })
+    v.scroll("project", ui.Box { h: .Fill, style: page }) { mut v => v.col("in", ui.Box { w: .Fixed { pt: wide }, gap: 10.0 }) { mut v =>
+        v.row("top", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            write(mut v, "title", fit(mut v, root_name(s, s.book.root), ui.Font.sized(24.0, ui.FACE_SEMIBOLD), wide - 260.0), 24.0, ui.FACE_SEMIBOLD, k.text)
+            icon_button(mut v, "choose", "Choose project", if s.page.choosing { "chevron.up" } else { "chevron.down" }, 28.0, 11.0, k.soft, .None, 7.0, .Page(.Choose))
+            v.space()
+            if !s.book.root.is_empty() {
+                segment(mut v, "memory", "Memory", !s.page.rules, k.text, .Page(.Rules(false)))
+                segment(mut v, "rules", "Permissions", s.page.rules, k.text, .Page(.Rules(true)))
+            }
+            soft_button(mut v, "done", "Done", false, .Page(.Open(false)))
+        }
+        if s.page.choosing {
+            let card = v.style(ui.Style { bg: .Some(k.raised), radius: 12.0, border_w: 1.0, border: .Some(k.line), pad: ui.Insets.all(5.0) })
+            v.col("roots", ui.Box { style: card }) { mut v =>
+                for i in 0..s.page.roots.len() { menu_row(mut v, "r$i", root_name(s, s.page.roots[i]), if s.page.roots[i] == s.loose { "" } else { s.page.roots[i].clone() }, "", k.soft, s.page.roots[i] == s.book.root, .Page(.Pick(i))) }
+            }
+        }
+        if s.page.rules { rules_part(s, mut v, wide) } else { memory_part(s, mut v, wide) }
+        if !s.note.is_empty() { write(mut v, "note", s.note, 12.5, ui.FACE_REGULAR, k.accent) }
+    } }
+}
+
+fn memory_part(s: App, mut v: ui.View<Msg>, wide: f32) {
+    let k = ink()
+    let you = s.book.root.is_empty()
+    if s.book.root == s.loose && !you {
+        return write(mut v, "none", "Threads without a folder have no project memory. They use what is under About you.", 13.5, ui.FACE_REGULAR, k.soft)
+    }
+    write(mut v, "about", if you { "What every model is told about you, in every project." } else { "Every model that works here is told this, and adds what it learns. Pinned notes, your own notes and Never do are only yours to change." }, 13.5, ui.FACE_REGULAR, k.soft)
+    if !you {
+        v.row("tools", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            soft_button(mut v, "learning", if s.book.learn { "Models may add notes: on" } else { "Models may add notes: off" }, false, .Page(.Learning))
+            soft_button(mut v, "study", "Have a model study the project", false, .Page(.Study))
+        }
+    }
+    if s.page.gone is .Some(_) {
+        v.row("undo", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            hug(mut v, "text", "Note deleted.", 13.0, k.soft)
+            soft_button(mut v, "go", "Undo", true, .Page(.Undo))
+        }
+    }
+    if you { return note_group(s, mut v, "you", "Notes", "Preferences and facts that hold everywhere", wide) }
+    for i in 0..KINDS.len() { note_group(s, mut v, KINDS[i], KIND_NAMES[i], KIND_NOTES[i], wide) }
+}
+
+fn note_group(s: App, mut v: ui.View<Msg>, kind: str, title: str, about: str, wide: f32) {
+    let k = ink()
+    let adding = s.page.editing == "new:$kind"
+    let top = v.style(ui.Style { pad: ui.Insets { left: 2.0, top: 14.0, right: 0.0, bottom: 0.0 } })
+    v.row("$kind-head", ui.Box { align: .Center, gap: 8.0, style: top }) { mut v =>
+        v.col("words", ui.Box { w: .Fixed { pt: wide - 50.0 }, gap: 1.0 }) { mut v =>
+            write(mut v, "title", title, 14.0, ui.FACE_SEMIBOLD, k.text)
+            write(mut v, "note", about, 12.5, ui.FACE_REGULAR, k.faint)
+        }
+        v.space()
+        icon_button(mut v, "add", "Add to $title", "plus", 28.0, 11.5, k.soft, .None, 7.0, .Page(.Edit(if adding { "" } else { "new:$kind" })))
+    }
+    let mine: Vec<u64> = []
+    for pass in 0..2 { for i in 0..s.book.notes.len() { if s.book.notes[i].kind == kind && s.book.notes[i].pinned == (pass == 0) { mine.push(i) } } }
+    if mine.is_empty() && !adding { return }
+    let card = v.style(ui.Style { bg: .Some(k.raised), radius: 12.0, border_w: 1.0, border: .Some(k.line), pad: ui.Insets.xy(16.0, 2.0) })
+    v.col(kind, ui.Box { style: card }) { mut v =>
+        for n in 0..mine.len() {
+            if n > 0 { rule(mut v, "rule$n") }
+            note_row(s, mut v, s.book.notes[mine[n]], wide)
+        }
+        if adding {
+            if !mine.is_empty() { rule(mut v, "rule-new") }
+            note_editor(s, mut v)
+        }
+    }
+}
+
+fn note_row(s: App, mut v: ui.View<Msg>, n: Note, wide: f32) {
+    let k = ink()
+    let row = v.style(ui.Style { pad: ui.Insets.xy(0.0, 9.0) })
+    v.col(n.id, ui.Box { style: row, gap: 4.0 }) { mut v =>
+        v.row("line", ui.Box { gap: 2.0 }) { mut v =>
+            v.col("words", ui.Box { w: .Fixed { pt: wide - 130.0 }, gap: 1.0 }) { mut v =>
+                write(mut v, "text", n.text, 13.5, ui.FACE_REGULAR, k.text)
+                let who = if n.by.is_empty() { "Written by you" } else { "Learned by ${n.by}" }
+                let day = if n.when == 0 { "" } else { ", ${std.time.format_rfc3339(std.time.Timestamp { ns: n.when.to_i64() * 1_000_000 })[..10].clone()}" }
+                write(mut v, "who", "$who$day", 12.0, ui.FACE_REGULAR, k.faint)
+            }
+            v.space()
+            icon_button(mut v, "pin", if n.pinned { "Unpin" } else { "Pin" }, if n.pinned { "pin.fill" } else { "pin" }, 28.0, 12.0, if n.pinned { k.accent } else { k.soft }, .None, 7.0, .Page(.Pin(n.id.clone())))
+            icon_button(mut v, "edit", "Edit", "pencil", 28.0, 12.0, k.soft, .None, 7.0, .Page(.Edit(n.id.clone())))
+            icon_button(mut v, "drop", "Delete", "trash", 28.0, 12.0, k.soft, .None, 7.0, .Page(.Drop(n.id.clone())))
+        }
+        if s.page.editing == n.id { note_editor(s, mut v) }
+    }
+}
+
+fn page_field(mut v: ui.View<Msg>, key: str, hint: str, f: ui.TextField) {
+    let k = ink()
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 6.0), radius: 7.0, focus_for: id, bg: .Some(k.bg), border_w: 1.0, border: .Some(k.line)
+        color: .Some(if f.value.is_empty() { k.faint } else { k.text })
+    })
+    v.text_field(key, hint, f, ui.FieldSpec { style: st }, { move c => Msg.Page(.Type(c)) })
+}
+
+fn note_editor(s: App, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { pad: ui.Insets.xy(0.0, 9.0) })
+    v.row("editor", ui.Box { gap: 8.0, align: .Center, style: st }) { mut v =>
+        page_field(mut v, "text", "Write a note", s.page.field)
+        v.on_key(.Enter, ui.Mods {}, .Page(.Keep))
+        soft_button(mut v, "keep", "Save", false, .Page(.Keep))
+        soft_button(mut v, "stop", "Cancel", true, .Page(.Edit("")))
+    }
+}
+
+fn rules_part(s: App, mut v: ui.View<Msg>, wide: f32) {
+    let k = ink()
+    let r = s.shown_rules()
+    write(mut v, "about", "Hemoglobin checks these before anything runs, for every model. Deny is final, even with Full access. By mode leaves it to the choice under the message box. Changes apply from your next message. Hemoglobin reads commands, not the scripts they run, so for a firm wall set Go outside the sandbox to Deny.", 13.5, ui.FACE_REGULAR, k.soft)
+    let card = v.style(ui.Style { bg: .Some(k.raised), radius: 12.0, border_w: 1.0, border: .Some(k.line), pad: ui.Insets.xy(16.0, 2.0) })
+    let row = v.style(ui.Style { pad: ui.Insets.xy(0.0, 9.0) })
+    v.col("actions", ui.Box { style: card }) { mut v =>
+        for i in 0..RULE_NAMES.len() {
+            if i > 0 { rule(mut v, "rule$i") }
+            v.row("a$i", ui.Box { gap: 2.0, align: .Center, style: row }) { mut v =>
+                v.col("words", ui.Box { w: .Fixed { pt: wide - 290.0 }, gap: 1.0 }) { mut v =>
+                    write(mut v, "name", RULE_NAMES[i], 13.5, ui.FACE_REGULAR, k.text)
+                    write(mut v, "note", RULE_NOTES[i], 12.0, ui.FACE_REGULAR, k.faint)
+                }
+                v.space()
+                for (say, label) in [("", "By mode"), ("allow", "Allow"), ("ask", "Ask"), ("deny", "Deny")] {
+                    segment(mut v, "s$label", label, r.word(i) == say, say_color(say), .Page(.Say { i, say: say.clone() }))
+                }
+            }
+        }
+    }
+    heading(mut v, "commands-head", "Commands", "Ask and Deny catch a command wherever it appears. Allow covers it exactly as written, even outside the sandbox; end it with a space and * to allow anything after it.")
+    if !r.commands.is_empty() { v.col("commands", ui.Box { style: card }) { mut v =>
+        for i in 0..r.commands.len() {
+            if i > 0 { rule(mut v, "rule$i") }
+            v.row("c$i", ui.Box { gap: 2.0, align: .Center, style: row }) { mut v =>
+                write(mut v, "what", fit(mut v, r.commands[i].what, ui.Font.sized(12.5, ui.FACE_MONO), wide - 250.0), 12.5, ui.FACE_MONO, k.text)
+                v.space()
+                for (say, label) in [("allow", "Allow"), ("ask", "Ask"), ("deny", "Deny")] {
+                    segment(mut v, "s$label", label, r.commands[i].say == say, say_color(say), .Page(.Command { i, say: say.clone() }))
+                }
+                icon_button(mut v, "drop", "Remove", "xmark", 28.0, 10.0, k.soft, .None, 7.0, .Page(.DropCommand(i)))
+            }
+        }
+    } }
+    v.row("add", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        page_field(mut v, "what", "Command, such as git push", s.page.field)
+        v.on_key(.Enter, ui.Mods {}, .Page(.AddCommand))
+        soft_button(mut v, "go", "Add", false, .Page(.AddCommand))
+        soft_button(mut v, "usual", "Add usual rules", true, .Page(.Usual))
+    }
+}

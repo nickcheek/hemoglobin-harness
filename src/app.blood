@@ -1,0 +1,1220 @@
+/// The window's state and everything that changes it.
+namespace hemoglobin
+
+@derive(Copy, Eq)
+pub enum Menu { None, Account, Model, Effort, Mode, Tab }
+
+pub enum Msg {
+    Wake
+    Open(u64)
+    NewThread
+    /// Deletes the thread whose first tab this is, with all its tabs.
+    DropThread(str)
+    /// Brings back what was deleted last.
+    Undelete
+    PickFolder
+    NoFolder
+    Edit(ui.FieldChange)
+    PasteText
+    LineBreak
+    LineBack
+    Submit
+    Stop
+    Say(Answer)
+    Fold(str)
+    Show(Menu)
+    PickAccount(u64)
+    PickModel(u64)
+    PickEffort(u64)
+    PickMode(u64)
+    /// Opens a new tab for a model of an account.
+    OpenTab { account: u64, model: str }
+    CloseTab(str)
+    /// Turns orchestration on or off for this tab.
+    Lead
+    /// Lets orchestrating tabs use an account, or stops them.
+    Lend(u64)
+    /// Moves this tab to another account and tries again.
+    Switch(u64)
+    /// Stops always allowing one saved action.
+    Forget(u64)
+    Accounts(bool)
+    Page(PageMsg)
+    Look(LookMsg)
+    Probe(ProbeMsg)
+    Flow(FlowMsg)
+    Impact(ImpactMsg)
+    SaveKey(u64)
+    DropKey(u64)
+    SignIn(u64)
+    EditName(ui.FieldChange)
+    EditUrl(ui.FieldChange)
+    AddAccount
+    Copy(u64)
+    CopyText(str)
+    OpenLink(str)
+    Again
+    Loosen
+    Latest
+    Quit
+}
+
+pub struct Access { pub signed_in: bool = false, pub checking: bool = false, pub detail: str = "" }
+
+/// A turn in progress.
+pub struct Run {
+    pub id: u64
+    pub thread: str
+    pub account: str
+    pub lane: u64
+    pub began: u64
+    /// Messages sent to the provider so far, to undo a request that never got an answer.
+    pub sent: u64 = 0
+    /// The orchestrating tab this turn works for, or empty.
+    pub boss: str = ""
+    /// The record of this turn in its thread.
+    pub turn: str = ""
+    /// Time spent waiting for the user's answer, and when the present wait began.
+    pub waited: u64 = 0
+    pub asked: u64 = 0
+}
+
+pub struct Pending { pub run: u64, pub id: str, pub title: str, pub detail: str, pub rule: str = "" }
+
+pub struct App {
+    pub settings: Settings
+    pub live: Vec<Access>
+    /// Threads in memory: the one on screen and any still working.
+    pub loaded: Vec<Thread> = []
+    pub current: str = ""
+    pub runs: Vec<Run> = []
+    /// Orchestrated jobs under way, at most one for each tab.
+    pub crews: Vec<Crew> = []
+    pub pending: Vec<Pending> = []
+    pub next_run: u64 = 1
+    /// Finished lines of the message being written; `field` is the line being typed.
+    pub above: str = ""
+    pub field: ui.TextField = ui.TextField {}
+    pub menu: Menu = .None
+    pub accounts_open: bool = false
+    pub unfolded: Vec<str> = []
+    pub new_name: ui.TextField = ui.TextField {}
+    pub new_url: ui.TextField = ui.TextField {}
+    /// Follow new text to the bottom until the user scrolls up.
+    pub follow: bool = true
+    /// Frames still to run after a change, and the conversation's height and position last frame.
+    pub settle: u64 = 2
+    pub last_most: f32 = 0.0
+    pub last_y: f32 = 0.0
+    /// Set when the last turn failed because the account ran out.
+    pub ran_out: bool = false
+    pub note: str = ""
+    /// The folder used by threads that are not about one.
+    pub loose: str = ""
+    /// The project page, and the notes it shows.
+    pub page: Page = Page {}
+    /// The page that shows what a model is sent.
+    pub look: Viewer = Viewer {}
+    pub book: Book = Book {}
+    /// The page that checks a session.
+    pub probe: Probe = Probe {}
+    /// The user's workflows, the page that shows them, offers to make one, and drafts being written.
+    pub flows: Flows = Flows {}
+    pub shelf: FlowShelf = FlowShelf {}
+    pub offers: Vec<Offer> = []
+    pub drafts: Vec<Drafting> = []
+    /// What was deleted last and where it was in the list, until something else is.
+    pub gone: Vec<Gone> = []
+    /// The page that works out what a change could break, and its reports.
+    pub impact: ImpactPage = ImpactPage {}
+    /// Tabs waiting for a copy of their project.
+    pub wanted: Vec<Wanted> = []
+}
+
+pub const EFFORTS: [str; 5] = ["low", "medium", "high", "xhigh", "max"]
+pub const EFFORT_NAMES: [str; 5] = ["Low", "Medium", "High", "Very high", "Max"]
+pub const MODES: [str; 4] = ["read-only", "ask", "workspace", "full"]
+pub const MODE_NAMES: [str; 4] = ["Read only", "Ask first", "Work in folder", "Full access"]
+
+pub fn App.start(m: Machine) -> App needs { std.sys.Fs } {
+    let settings = load_settings(m)
+    let live: Vec<Access> = []
+    for _ in settings.accounts { live.push(Access {}) }
+    let s = App { settings: move settings, live: move live, loose: m.loose(), flows: load_flows(m) }
+    empty_deleted(m, mut s)
+    if !s.settings.threads.is_empty() {
+        if reopen(m, s.settings.threads[0]) is .Some(t) {
+            s.current = t.id.clone()
+            s.loaded.push(t)
+        }
+    }
+    s
+}
+
+/// What to call a thread's folder.
+pub fn App.folder_name(s: App, cwd: str) -> str { if cwd == s.loose { "No folder" } else { std.path.file_name(cwd) ?? cwd.clone() } }
+
+pub fn App.thread(s: App) -> Option<u64> { s.find(s.current) }
+
+pub fn App.find(s: App, id: str) -> Option<u64> {
+    for i in 0..s.loaded.len() { if s.loaded[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn App.account_at(s: App, id: str) -> u64 { account_in(s.settings, id) }
+
+pub fn account_in(s: Settings, id: str) -> u64 {
+    for i in 0..s.accounts.len() { if s.accounts[i].id == id { return i } }
+    0
+}
+
+pub fn App.run_of(s: App, thread: str) -> Option<u64> {
+    for i in 0..s.runs.len() { if s.runs[i].thread == thread { return .Some(i) } }
+    .None
+}
+
+/// The question waiting for an answer in the tab on screen, its own or a helper's.
+pub fn App.asking(s: App) -> Option<u64> {
+    for i in 0..s.pending.len() {
+        for r in s.runs { if r.id == s.pending[i].run && (r.thread == s.current || r.boss == s.current) { return .Some(i) } }
+    }
+    .None
+}
+
+pub fn backend_of(a: SavedAccount) -> Backend { Backend.parse(a.backend) ?? .Chat }
+
+/// Whether the account can be used as it stands.
+pub fn App.ready(s: App, at: u64) -> bool {
+    let a = s.settings.accounts[at].clone()
+    if backend_of(a).is_plan() { return s.live[at].signed_in }
+    a.has_key || is_local(a.base_url)
+}
+
+/// The API account to offer when a plan runs out, or the other way round.
+pub fn App.fallback(s: App) -> Option<u64> {
+    let t = s.thread()?
+    let now = s.account_at(s.loaded[t].account)
+    let plan = backend_of(s.settings.accounts[now].clone()).is_plan()
+    for i in 0..s.settings.accounts.len() {
+        if i != now && s.ready(i) && backend_of(s.settings.accounts[i].clone()).is_plan() != plan { return .Some(i) }
+    }
+    .None
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+fn row(kind: str, text: str) -> Row { Row { kind: kind.clone(), text: text.clone() } }
+
+/// Adds streamed text to the last row of `kind`, starting one if something else came between.
+fn grow(mut t: Thread, kind: str, delta: str) {
+    let n = t.rows.len()
+    if n > 0 && t.rows[n - 1].kind == kind { t.rows[n - 1].text.push(delta) } else if !delta.trim().is_empty() { t.rows.push(row(kind, delta)) }
+}
+
+fn tool_row(t: Thread, id: str) -> Option<u64> {
+    let i = t.rows.len()
+    while i > 0 {
+        i -= 1
+        if t.rows[i].id == id && t.rows[i].kind == "tool" { return .Some(i) }
+    }
+    .None
+}
+
+/// How much of one tool's output is retold, in bytes.
+pub const TOOL_RETOLD: u64 = 4_000
+
+/// A row as it is retold: messages in full, long tool output shortened.
+pub fn retold_text(r: Row) -> str {
+    if r.kind == "user" { return "${r.read}${r.text}" }
+    if r.kind != "tool" { return r.text.clone() }
+    let text = if r.read.is_empty() { r.text.clone() } else { r.read.clone() }
+    // What was read is already cut when saved, so a full piece may have had more.
+    if text.len() < TOOL_RETOLD - 3 { return text }
+    "${text[..text.floor_char_boundary(TOOL_RETOLD)].clone()}\n(Shortened. Run the tool again if you need the rest.)"
+}
+
+/// The most earlier conversation a model is retold, in bytes.
+pub const RETELL_MOST: u64 = 120_000
+
+/// Rows an account has not seen, as plain text for it to read. Long output is shortened.
+fn retell(t: Thread, from: u64, to: u64) -> str {
+    let out = ""
+    for i in from..to {
+        let r = t.rows[i].clone()
+        if r.off { continue }
+        let short = retold_text(r)
+        match r.kind {
+            "user" => out.push("User: $short\n\n")
+            "assistant" => out.push("Assistant: ${r.text}\n\n")
+            "tool" => out.push("[Tool ${r.name}: ${r.title}, ${r.status}]\n$short\n\n")
+            _ => {}
+        }
+    }
+    if out.len() > RETELL_MOST { "[Earlier parts left out]\n${out[out.floor_char_boundary(out.len() - RETELL_MOST)..].clone()}" } else { out }
+}
+
+fn track_of(mut t: Thread, account: str) -> u64 {
+    for i in 0..t.tracks.len() { if t.tracks[i].account == account { return i } }
+    t.tracks.push(Track { account: account.clone() })
+    t.tracks.len() - 1
+}
+
+fn free_lane(s: App, want: u64) -> u64 {
+    if !s.runs.any({ r => r.lane == want }) { return want }
+    for l in 0..TURN_LANES { if !s.runs.any({ r => r.lane == l }) { return l } }
+    want
+}
+
+/// Starts a turn for the last user row of thread `at`.
+fn launch(h: Hub, mut s: App, at: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, ui.desktop.CredentialHost }
+{
+    let last = s.loaded[at].rows.len() - 1
+    let text = retold_text(s.loaded[at].rows[last])
+    let shut = rules_for(h.sys, s.settings, s.loaded[at].cwd).outside == "deny"
+    s.loaded[at].tracks.retain({ k => k.shut == shut })
+    let seen: u64 = 0
+    for k in s.loaded[at].tracks { if k.account == s.loaded[at].account { seen = k.synced } }
+    let catch_up = retell(s.loaded[at], seen, last)
+    let id = s.loaded[at].id.clone()
+    if s.loaded[at].lead && s.crew_of(id).is_none() { s.crews.push(Crew { thread: id.clone(), began: std.sys.Clock.now() }) }
+    let prompt = if s.crew_of(id).is_some() { "${lead_brief(s).trim().clone()}\n\n$text" } else { text }
+    if send(h, mut s, at, prompt, catch_up, "") == 0 { s.crews.retain({ c => c.thread != id }) }
+}
+
+/// The current account's own history, or an empty one when it has to begin again. Web access is
+/// fixed when a conversation begins, so a changed rule begins a new one, caught up.
+pub fn track_for(t: Thread, rules: Rules) -> Track {
+    for k in t.tracks { if k.account == t.account && k.shut == (rules.outside == "deny") { return k.clone() } }
+    Track { account: t.account.clone() }
+}
+
+/// The next turn of `t` as it would be sent, all but the key.
+pub fn draft_job(m: Machine, settings: Settings, t: Thread, prompt: str) -> Job needs { std.sys.Fs } {
+    let a = settings.accounts[account_in(settings, t.account)].clone()
+    let b = backend_of(a)
+    let rules = rules_for(m, settings, t.cwd)
+    let track = track_for(t, rules)
+    let (memory_seen, pins_seen) = (track.memory.clone(), track.pins.clone())
+    let memory = recall(m, t.cwd, rules, t.muted, mut memory_seen)
+    let pins = pinned(m, t.pins, mut pins_seen)
+    Job {
+        run: 0
+        account: Account { id: a.id.clone(), name: a.name.clone(), backend: b, base_url: a.base_url.clone() }
+        model: t.model.clone()
+        effort: if b is .Chat { "" } else { t.effort.clone() }
+        mode: Mode.parse(t.mode)
+        cwd: t.cwd.clone()
+        prompt: prompt.clone()
+        catch_up: retell(t, track.synced, t.rows.len())
+        memory, rules, pins
+        muted: t.muted.clone()
+        closed: is_gathered(m, t.cwd)
+        thread: t.id.clone()
+        memory_seen, pins_seen
+        wires: track.wires.clone()
+        session: track.session.clone()
+        rev: track.rev
+    }
+}
+
+/// Starts a turn with `prompt` and returns its number, or 0 if it could not start.
+pub fn send(h: Hub, mut s: App, at: u64, prompt: str, catch_up: str, boss: str) -> u64
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, ui.desktop.CredentialHost }
+{
+    s.ran_out = false
+    // Services may reuse a tool's id in a later turn, so finished rows give theirs up.
+    for r in mut s.loaded[at].rows { if !r.id.is_empty() {
+        r.mark = r.id.clone()
+        r.id = ""
+    } }
+    let a = s.settings.accounts[s.account_at(s.loaded[at].account)].clone()
+    let b = backend_of(a)
+    let key = if b.is_plan() || !a.has_key { "" } else {
+        read_key(a.id) ?? {
+            s.loaded[at].rows.push(row("error", "The Keychain did not release the key for ${a.name}. Allow access, or save the key again in Accounts."))
+            return 0
+        }
+    }
+    let run = s.next_run
+    s.next_run += 1
+    let k = track_of(mut s.loaded[at], a.id)
+    let last = s.loaded[at].rows.len()
+    while last > 0 {
+        last -= 1
+        if s.loaded[at].rows[last].kind == "user" { break }
+    }
+    if last < s.loaded[at].rows.len() { s.loaded[at].rows[last].by = a.id.clone() }
+    let job = Job { run, key, catch_up: catch_up.clone(), ..draft_job(h.sys, s.settings, s.loaded[at], prompt) }
+    if job.wires.is_empty() && job.session.is_empty() { s.loaded[at].tracks[k].from = last }
+    s.loaded[at].tracks[k].shut = job.rules.outside == "deny"
+    s.loaded[at].tracks[k].memory = job.memory_seen.clone()
+    s.loaded[at].tracks[k].pins = job.pins_seen.clone()
+    let lane = free_lane(s, at % TURN_LANES)
+    let t = s.loaded[at].clone()
+    h.control.with { mut c => c.homes.insert(run, t.cwd.clone()) }
+    s.runs.push(Run { id: run, thread: t.id.clone(), account: a.id.clone(), lane, began: std.sys.Clock.now(), boss: boss.clone() })
+    if boss.is_empty() && t.id == s.current { s.follow = true }
+    if last < s.loaded[at].rows.len() && !is_hidden(boss) { begin_turn(h, mut s, at, last, run) }
+    h.give(lane, .Turn(job))
+    run
+}
+
+fn is_blank(s: App) -> bool { s.above.trim().is_empty() && s.field.value.trim().is_empty() }
+
+fn new_thread(mut s: App, cwd: str) needs { std.sys.Clock } {
+    let at = s.account_at(s.settings.account)
+    if !s.ready(at) { for i in 0..s.settings.accounts.len() { if s.ready(i) {
+        at = i
+        break
+    } } }
+    let a = s.settings.accounts[at].clone()
+    let id = "t${now_ms()}"
+    let model = if a.models.is_empty() { "" } else { a.models[0].clone() }
+    s.loaded.push(Thread { id: id.clone(), cwd: cwd.clone(), account: a.id.clone(), model, mode: s.settings.mode.clone() })
+    let _ = try s.settings.threads.insert(0, Listing { id: id.clone(), title: "New thread", cwd: cwd.clone(), account: a.id.clone(), model: s.loaded[s.loaded.len() - 1].model.clone() })
+    s.settings.cwd = cwd.clone()
+    s.current = id
+    s.ran_out = false
+}
+
+/// Moves an empty thread to `cwd`, or starts a new one there.
+fn use_folder(m: Machine, mut s: App, cwd: str) needs { std.sys.Fs, std.sys.Clock } {
+    let home = s.home()
+    // Every tab moves together, so all of them must be empty and at rest.
+    let empty = s.thread().is_some()
+    for i in s.tabs(home) {
+        let l = s.settings.threads[i].clone()
+        if s.find(l.id).is_none() { if reopen(m, l) is .Some(t) { s.loaded.push(t) } }
+        if s.find(l.id) is .Some(t) { if !s.loaded[t].rows.is_empty() { empty = false } } else { empty = false }
+    }
+    if empty {
+        for l in mut s.settings.threads { if home_of(l) == home {
+            l.cwd = cwd.clone()
+            for t in mut s.loaded { if t.id == l.id {
+                t.cwd = cwd.clone()
+                if l.updated != 0 { let _ = save_thread(m, t) }
+            } }
+        } }
+        s.settings.cwd = cwd.clone()
+    } else { new_thread(mut s, cwd) }
+    trim_loaded(mut s)
+    let _ = save_settings(m, s.settings)
+}
+
+pub fn home_of(l: Listing) -> str { if l.group.is_empty() { l.id.clone() } else { l.group.clone() } }
+
+/// Every tab of the thread `home`, oldest first, as places in the thread list.
+pub fn App.tabs(s: App, home: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.settings.threads.len() {
+        if home_of(s.settings.threads[i]) != home { continue }
+        let at = out.len()
+        while at > 0 && s.settings.threads[out[at - 1]].id > s.settings.threads[i].id { at -= 1 }
+        let _ = try out.insert(at, i)
+    }
+    out
+}
+
+/// The thread on screen, whichever of its tabs is showing.
+/// The folder a thread is listed under. A try in a copy stays with the thread it came from.
+pub fn App.place(s: App, i: u64) -> str {
+    let l = s.settings.threads[i].clone()
+    if l.cwd.contains(" Replays/") && !l.group.is_empty() { for x in s.settings.threads { if home_of(x) == l.group && !x.cwd.contains(" Replays/") { return x.cwd.clone() } } }
+    l.cwd
+}
+
+pub fn App.home(s: App) -> str {
+    for l in s.settings.threads { if l.id == s.current { return home_of(l) } }
+    ""
+}
+
+/// Notes a tab's account and model in the thread list, where the tab bar reads them.
+fn relabel(mut s: App, t: u64) {
+    for l in mut s.settings.threads { if l.id == s.loaded[t].id {
+        l.account = s.loaded[t].account.clone()
+        l.model = s.loaded[t].model.clone()
+    } }
+}
+
+fn go_to(m: Machine, mut s: App, id: str) needs { std.sys.Fs } {
+    if s.find(id).is_none() {
+        let found: Option<Thread> = .None
+        for l in s.settings.threads { if l.id == id { found = reopen(m, l) } }
+        let .Some(t) = found else {
+            s.note = "That thread’s file is missing or damaged."
+            return
+        }
+        s.loaded.push(t)
+    }
+    // Threads saved by earlier versions do not list their model.
+    if s.find(id) is .Some(t) { relabel(mut s, t) }
+    s.current = id.clone()
+    s.note = ""
+    s.ran_out = false
+    s.follow = true
+    trim_loaded(mut s)
+}
+
+fn fresh_id(s: App) -> str needs { std.sys.Clock } {
+    let n = now_ms()
+    while s.settings.threads.any({ l => l.id == "t$n" }) { n += 1 }
+    "t$n"
+}
+
+/// Opens a tab for `model`, which starts from the conversation so far and then goes its own way.
+/// Unless `always_new`, a tab already open for the model is shown instead, and a tab with nothing
+/// in it yet just changes model.
+fn open_tab(m: Machine, mut s: App, at: u64, model: str, always_new: bool) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(t) = s.thread() else { return }
+    relabel(mut s, t)
+    let account = s.settings.accounts[at].id.clone()
+    s.settings.account = account.clone()
+    let home = s.home()
+    if !always_new && s.loaded[t].account == account && s.loaded[t].model == model { return }
+    if !always_new { for i in s.tabs(home) {
+        let l = s.settings.threads[i].clone()
+        if !l.helper && l.id != s.current && l.account == account && l.model == model { return go_to(m, mut s, l.id) }
+    } }
+    if !always_new && s.loaded[t].rows.is_empty() {
+        s.loaded[t].account = account
+        s.loaded[t].model = model.clone()
+        return relabel(mut s, t)
+    }
+    // An unfinished turn stays behind, and so do errors.
+    let end = s.loaded[t].rows.len()
+    if s.busy(s.current) { while end > 0 {
+        end -= 1
+        if s.loaded[t].rows[end].kind == "user" { break }
+    } }
+    let rows: Vec<Row> = []
+    for i in 0..end { if s.loaded[t].rows[i].kind != "error" { rows.push(s.loaded[t].rows[i].clone()) } }
+    let id = fresh_id(s)
+    let old = s.loaded[t].clone()
+    s.loaded.push(Thread {
+        id: id.clone(), title: old.title.clone(), cwd: old.cwd.clone(), account: account.clone(), model: model.clone(), effort: old.effort.clone()
+        // Full access is given tab by tab.
+        mode: if old.mode == "full" { s.settings.mode.clone() } else { old.mode.clone() }
+        pins: old.pins.clone(), muted: old.muted.clone(), turns: old.turns.clone()
+        rows: move rows
+    })
+    let _ = try s.settings.threads.insert(0, Listing { id: id.clone(), title: if old.title.is_empty() { "New thread" } else { old.title.clone() }, cwd: old.cwd.clone(), group: home, account, model: model.clone() })
+    s.current = id
+    s.ran_out = false
+    s.follow = true
+    keep(m, mut s, s.loaded.len() - 1)
+    trim_loaded(mut s)
+}
+
+pub struct Gone { pub at: u64, pub entry: Listing }
+
+fn deleted_path(m: Machine, id: str) -> str { std.path.join(m.data, "deleted/$id.json") }
+
+/// Whether an id is one Hemoglobin made, so that it can name a file.
+fn plain_id(id: str) -> bool { id.starts_with("t") && !id.contains("/") && !id.contains(".") }
+
+/// A try on another model takes its copy of the project with it.
+fn trash_copy(m: Machine, id: str) needs { std.sys.Fs } {
+    let copy = std.path.join(copies_dir(m), id)
+    if std.sys.Fs.exists(copy) ?? false { let _ = try std.sys.Fs.rename(copy, std.path.join(m.home, ".Trash/Hemoglobin copy $id")) }
+}
+
+/// Takes one tab off the list and sets its file aside, where it can still be brought back.
+/// Returns false, and changes nothing, if the file could not be moved.
+fn discard(m: Machine, mut s: App, id: str) -> bool needs { std.sys.Fs } {
+    if !plain_id(id) { return false }
+    let file = std.path.join(m.data, "threads/$id.json")
+    let kept = std.sys.Fs.exists(file) ?? true
+    if !kept { trash_copy(m, id) } else {
+        let _ = try std.sys.Fs.make_dir_all(std.path.join(m.data, "deleted"))
+        if (try std.sys.Fs.rename(file, deleted_path(m, id))) is .Err(_) {
+            s.note = "Could not delete the thread. Its file could not be moved."
+            return false
+        }
+    }
+    for i in 0..s.settings.threads.len() { if s.settings.threads[i].id == id {
+        // An empty tab has nothing to bring back.
+        if kept { s.gone.push(Gone { at: i + s.gone.len(), entry: s.settings.threads[i].clone() }) }
+    } }
+    s.settings.threads.retain({ l => l.id != id })
+    s.loaded.retain({ t => t.id != id })
+    true
+}
+
+/// Moves what was deleted earlier to the macOS Trash. Anything that will not move stays for next time.
+fn empty_deleted(m: Machine, mut s: App) needs { std.sys.Fs } {
+    s.gone = []
+    let found = std.sys.Fs.list(std.path.join(m.data, "deleted")) ?? return
+    for e in found {
+        if !e.name.ends_with(".json") { continue }
+        let id = e.name[..e.name.len() - 5].clone()
+        // A listed thread is in use, whatever this folder says.
+        if !plain_id(id) || s.settings.threads.any({ l => l.id == id }) { continue }
+        trash_copy(m, id)
+        let _ = try std.sys.Fs.rename(deleted_path(m, id), std.path.join(m.home, ".Trash/Hemoglobin $id.json"))
+    }
+}
+
+/// Frees threads that are neither on screen nor working.
+fn trim_loaded(mut s: App) {
+    let keep: Vec<Thread> = []
+    for t in std.mem.take(mut s.loaded) {
+        // An empty tab may have choices made in it that are not in a file.
+        if t.id == s.current || s.busy(t.id) || (t.rows.is_empty() && s.settings.threads.any({ l => l.id == t.id })) { keep.push(t.clone()) }
+    }
+    s.loaded = move keep
+}
+
+fn choose_account(mut s: App, at: u64) {
+    let .Some(t) = s.thread() else { return }
+    let a = s.settings.accounts[at].clone()
+    s.loaded[t].account = a.id.clone()
+    if !a.models.contains(s.loaded[t].model) { s.loaded[t].model = if a.models.is_empty() { "" } else { a.models[0].clone() } }
+    s.settings.account = a.id
+    s.ran_out = false
+    relabel(mut s, t)
+}
+
+fn check(h: Hub, mut s: App, at: u64) needs { ui.desktop.CredentialHost } {
+    let a = s.settings.accounts[at].clone()
+    let b = backend_of(a)
+    let account = Account { id: a.id.clone(), name: a.name.clone(), backend: b, base_url: a.base_url.clone() }
+    s.live[at].checking = true
+    if b.is_plan() { return h.give(TURN_LANES, .CheckSignIn(account)) }
+    h.give(TURN_LANES, .ListModels { account, key: read_key(a.id) ?? "" })
+}
+
+/// Looks up both plan sign-ins when the app opens.
+pub fn first_checks(h: Hub, mut s: App) needs { ui.desktop.CredentialHost } {
+    for i in 0..s.settings.accounts.len() { if backend_of(s.settings.accounts[i].clone()).is_plan() { check(h, mut s, i) } }
+}
+
+pub fn feed_id() -> ui.Id { ui.key("root").child("main").child("body").child("feed") }
+pub fn composer_id() -> ui.Id { ui.key("root").child("main").child("body").child("dock").child("in").child("composer").child("writing").child("line").child("message") }
+
+pub fn update(h: Hub, mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Process, ui.desktop.CredentialHost, ui.desktop.Host }
+{
+    let m = h.sys
+    if !(msg is .Wake | .Show(_)) { s.menu = .None }
+    // Two more frames: one to measure what changed, one to show it scrolled into place.
+    s.settle = 2
+    match move msg {
+        .Wake => {
+            let events: Vec<Event> = []
+            h.take(mut events)
+            let (asking, running) = (s.pending.len(), s.runs.len())
+            for e in move events { take_event(h, mut s, e) }
+            // The composer moves when an approval card comes or goes, and would lose the keyboard.
+            if !s.accounts_open && (s.pending.len() != asking || s.runs.len() != running) { cmds.focus(composer_id()) }
+        }
+        .Open(i) => {
+            s.accounts_open = false
+            s.page.open = false
+            s.look.open = false
+            s.probe.open = false
+            s.shelf.open = false
+            s.impact.open = false
+            let id = s.settings.threads[i].id.clone()
+            go_to(m, mut s, id)
+            cmds.focus(composer_id())
+        }
+        .NewThread => {
+            s.accounts_open = false
+            s.page.open = false
+            s.look.open = false
+            s.probe.open = false
+            s.shelf.open = false
+            s.impact.open = false
+            let cwd = if s.settings.cwd.is_empty() { s.loose.clone() } else { s.settings.cwd.clone() }
+            new_thread(mut s, cwd)
+            trim_loaded(mut s)
+            cmds.focus(composer_id())
+        }
+        .PickFolder => {
+            let picked = ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                title: .Some("Choose a folder to work in"), prompt: .Some("Choose"), can_choose_files: false, can_choose_directories: true
+            }) catch { _ => .None }
+            let .Some(paths) = picked else { return }
+            if paths.is_empty() { return }
+            use_folder(m, mut s, real_path(m, "/", paths[0]))
+            cmds.focus(composer_id())
+        }
+        .NoFolder => {
+            let cwd = s.loose.clone()
+            use_folder(m, mut s, cwd)
+            cmds.focus(composer_id())
+        }
+        .DropThread(home) => {
+            let here = home == s.home()
+            let ids: Vec<str> = []
+            for i in s.tabs(home) { ids.push(s.settings.threads[i].id.clone()) }
+            for id in ids { if s.busy(id) { return } }
+            empty_deleted(m, mut s)
+            for id in ids { let _ = discard(m, mut s, id) }
+            if here && s.find(s.current).is_none() { s.current = "" }
+            trim_loaded(mut s)
+            let _ = save_settings(m, s.settings)
+        }
+        .Undelete => {
+            let back = std.mem.take(mut s.gone)
+            let first = ""
+            // They were taken from the top down, so putting them back that way lands each where it was.
+            for n in 0..back.len() {
+                let g = back[n].clone()
+                let _ = try std.sys.Fs.rename(deleted_path(m, g.entry.id), std.path.join(m.data, "threads/${g.entry.id}.json"))
+                let _ = try s.settings.threads.insert(std.num.min(g.at, s.settings.threads.len()), g.entry.clone())
+                if first.is_empty() { first = g.entry.id.clone() }
+            }
+            let _ = save_settings(m, s.settings)
+            if !first.is_empty() {
+                go_to(m, mut s, first)
+                cmds.send(.Accounts(false))
+            }
+        }
+        .CloseTab(id) => {
+            let home = s.home()
+            if s.busy(id) { return }
+            empty_deleted(m, mut s)
+            if s.tabs(home).len() > 1 {
+                if !discard(m, mut s, id) { return }
+                if id == s.current {
+                    let left = s.tabs(home)
+                    let next = s.settings.threads[left[left.len() - 1]].id.clone()
+                    go_to(m, mut s, next)
+                }
+            } else {
+                // The thread's only tab: an empty thread goes, and any other stays in the list.
+                if s.thread() is .Some(t) && s.loaded[t].rows.is_empty() { let _ = discard(m, mut s, id) }
+                s.current = ""
+            }
+            trim_loaded(mut s)
+            let _ = save_settings(m, s.settings)
+            cmds.focus(composer_id())
+        }
+        .Edit(change) => {
+            let _ = s.field.apply_change(change)
+            // Wrap a long line by moving its finished words up, keeping the paragraph whole.
+            if s.field.value.len() > 96 && s.field.selection.caret == s.field.value.len() {
+                let cut = std.text.rfind(s.field.value, " ") ?? 0
+                if cut > 40 {
+                    s.above.push(s.field.value[..cut + 1].clone())
+                    let rest = s.field.value[cut + 1..].clone()
+                    s.field.set(rest)
+                    s.field.select(rest.len(), rest.len())
+                }
+            }
+        }
+        .PasteText => {
+            // The field itself is one line, so a pasted block's finished lines join the ones above.
+            let text = std.text.replace(clipboard_text(), "\r\n", "\n")
+            if !text.contains("\n") {
+                let _ = s.field.paste(text)
+                return
+            }
+            let (a, b) = (s.field.selection.start(), s.field.selection.end())
+            let cut = (std.text.rfind(text, "\n") ?? 0) + 1
+            let tail = "${text[cut..]}${s.field.value[b..]}"
+            s.above.push("${s.field.value[..a]}${text[..cut]}")
+            s.field.set(tail)
+            s.field.select(tail.len(), tail.len())
+        }
+        .LineBreak => {
+            s.above.push("${s.field.value}\n")
+            s.field.set("")
+        }
+        .LineBack => {
+            // Brings the previous line back down to edit it.
+            if s.above.is_empty() { return }
+            let body = s.above.trim_end()
+            let cut = try std.text.rfind(body, "\n")
+            let from = if cut is .Ok(c) { c + 1 } else { 0 }
+            let line = "${body[from..].clone()}${if s.field.value.is_empty() || !s.above.ends_with(" ") { "" } else { " " }}${s.field.value}"
+            s.above = s.above[..from].clone()
+            s.field.set(line)
+            s.field.select(line.len(), line.len())
+        }
+        .Submit => {
+            if is_blank(s) { return }
+            let .Some(t) = s.thread() else { return cmds.send(.NewThread) }
+            let at = s.account_at(s.loaded[t].account)
+            if !s.busy(s.current) && !s.ready(at) {
+                s.accounts_open = true
+                s.page.open = false
+            s.look.open = false
+            s.probe.open = false
+            s.shelf.open = false
+            s.impact.open = false
+                return
+            }
+            let text = "${s.above}${s.field.value}".trim().clone()
+            let folder = s.flow_folder(s.loaded[t])
+            let flow = s.called(text, folder)
+            if text.starts_with("/") && s.busy(s.current) && flow.is_some() {
+                s.note = "Start a workflow once this turn is done."
+                return
+            }
+            if !s.impact.brief.is_empty() && s.busy(s.current) {
+                s.note = "The impact report goes with a new message. Wait for this turn, or remove the report."
+                return
+            }
+            if flow.is_none() && text.len() > 1 && text.starts_with("/") && !text.contains(" ") {
+                // Finishes a name instead of sending half of one.
+                for f in s.flows.list { if f.name.starts_with(text[1..]) && !f.steps.is_empty() && f.fits(folder) { return s.field.set("/${f.name} ") } }
+            }
+            s.above = ""
+            s.field.set("")
+            s.offers.retain({ o => o.thread != s.current })
+            let said = row("user", text)
+            if flow is .Some(f) {
+                said.name = s.flows.list[f].id.clone()
+                said.read = s.flows.list[f].told()
+            }
+            for r in s.impact.list { if r.id == s.impact.brief { said.read = "${r.brief()}${said.read}" } }
+            s.impact.brief = ""
+            s.loaded[t].rows.push(said)
+            if s.loaded[t].title.is_empty() {
+                let first = text.lines()[0].clone()
+                // Another tab may have named the thread already.
+                let named = ""
+                for l in s.settings.threads { if l.id == s.current && l.title != "New thread" { named = l.title.clone() } }
+                let title = if !named.is_empty() { named } else if first.len() > 48 { "${first[..first.floor_char_boundary(46)].trim().clone()}…" } else { first }
+                s.loaded[t].title = title.clone()
+                let home = s.home()
+                for l in mut s.settings.threads { if home_of(l) == home { l.title = title.clone() } }
+            }
+            s.follow = true
+            if s.run_of(s.current) is .Some(r) { h.steer(s.runs[r].id, text) } else if s.crew_of(s.current) is .Some(c) { s.crews[c].notes.push(text) } else { launch(h, mut s, t) }
+            keep(m, mut s, t)
+        }
+        .Again => {
+            // Sends the last message again after a failure.
+            let .Some(t) = s.thread() else { return }
+            if s.busy(s.current) { return }
+            while !s.loaded[t].rows.is_empty() && s.loaded[t].rows[s.loaded[t].rows.len() - 1].kind == "error" { let _ = try s.loaded[t].rows.pop() }
+            let n = s.loaded[t].rows.len()
+            if n == 0 { return }
+            if s.loaded[t].rows[n - 1].kind != "user" { s.loaded[t].rows.push(row("user", "Continue from where you stopped.")) }
+            launch(h, mut s, t)
+        }
+        .Stop => {
+            if s.run_of(s.current) is .Some(r) { h.stop(s.runs[r].id) }
+            let id = s.current.clone()
+            disband(h, mut s, id)
+        }
+        .Lead => { if s.thread() is .Some(t) {
+            s.loaded[t].lead = !s.loaded[t].lead
+            if !s.loaded[t].rows.is_empty() { let _ = save_thread(m, s.loaded[t]) }
+            cmds.focus(composer_id())
+        } }
+        .Lend(i) => {
+            s.settings.accounts[i].helper = !s.settings.accounts[i].helper
+            let _ = save_settings(m, s.settings)
+        }
+        .Say(answer) => {
+            if s.asking() is .Some(i) {
+                if answer is .AllowAlways && !s.pending[i].rule.is_empty() && s.thread() is .Some(t) {
+                    s.settings.always.push(Grant { cwd: s.loaded[t].cwd.clone(), rule: s.pending[i].rule.clone(), title: s.pending[i].title.clone(), detail: s.pending[i].detail.clone() })
+                    let _ = save_settings(m, s.settings)
+                }
+                let (rule, run) = (s.pending[i].rule.clone(), s.pending[i].run)
+                h.answer(run, s.pending[i].id, answer)
+                let _ = try s.pending.remove(i)
+                if answer is .AllowAlways && !rule.is_empty() {
+                    // Others already waiting on the same action in this folder are answered too.
+                    let home = h.control.with { mut c => c.homes.get(run) ?? "" }
+                    let left: Vec<Pending> = []
+                    for p in std.mem.take(mut s.pending) {
+                        if p.rule == rule && h.control.with({ mut c => c.homes.get(p.run) ?? "" }) == home { h.answer(p.run, p.id, .Allow) } else { left.push(p.clone()) }
+                    }
+                    s.pending = move left
+                }
+                for r in mut s.runs { if r.asked != 0 && !s.pending.any({ p => p.run == r.id }) {
+                    r.waited += std.sys.Clock.now() - r.asked
+                    r.asked = 0
+                } }
+                cmds.focus(composer_id())
+            }
+        }
+        .Fold(id) => { if s.unfolded.contains(id) { s.unfolded.retain({ x => x != id }) } else { s.unfolded.push(id) } }
+        .Show(which) => s.menu = if s.menu == which { .None } else { which }
+        .PickAccount(i) => {
+            if !s.ready(i) { s.accounts_open = true } else if s.thread() is .Some(t) {
+                let models = s.settings.accounts[i].models.clone()
+                let model = if models.contains(s.loaded[t].model) { s.loaded[t].model.clone() } else if models.is_empty() { "" } else { models[0].clone() }
+                open_tab(m, mut s, i, model, false)
+                cmds.focus(composer_id())
+            }
+            let _ = save_settings(m, s.settings)
+        }
+        .PickModel(i) => {
+            if s.thread() is .Some(t) {
+                let models = s.settings.accounts[s.account_at(s.loaded[t].account)].models.clone()
+                if i < models.len() { open_tab(m, mut s, s.account_at(s.loaded[t].account), models[i], false) }
+                let _ = save_settings(m, s.settings)
+                cmds.focus(composer_id())
+            }
+        }
+        .OpenTab { account, model } => {
+            open_tab(m, mut s, account, model, true)
+            let _ = save_settings(m, s.settings)
+            cmds.focus(composer_id())
+        }
+        .Switch(i) => {
+            choose_account(mut s, i)
+            let _ = save_settings(m, s.settings)
+            cmds.send(.Again)
+        }
+        .Forget(i) => {
+            let g = s.settings.always.remove(i) ?? return
+            let key = always_key(g.cwd, g.rule)
+            h.control.with { mut c => c.always.retain({ x => x != key }) }
+            let _ = save_settings(m, s.settings)
+        }
+        .PickEffort(i) => { if s.thread() is .Some(t) { s.loaded[t].effort = EFFORTS[i].clone() } }
+        .PickMode(i) => {
+            if s.thread() is .Some(t) { s.loaded[t].mode = MODES[i].clone() }
+            // Full access is chosen thread by thread and never carried into a new one.
+            if MODES[i] != "full" { s.settings.mode = MODES[i].clone() }
+        }
+        .Page(p) => on_page(m, mut s, move p, mut cmds)
+        .Look(l) => on_look(m, mut s, move l, mut cmds)
+        .Probe(p) => on_probe(h, mut s, move p, mut cmds)
+        .Flow(f) => on_flow(h, mut s, move f, mut cmds)
+        .Impact(i) => on_impact(h, mut s, move i, mut cmds)
+        .Accounts(open) => {
+            s.accounts_open = open
+            s.page.open = false
+            s.look.open = false
+            s.probe.open = false
+            s.shelf.open = false
+            s.impact.open = false
+            if !open { cmds.focus(composer_id()) }
+        }
+        .SaveKey(i) => {
+            let secret = clipboard_text().trim().clone()
+            // Refuse anything that is plainly not a key, such as a copied paragraph.
+            if secret.len() < 8 || secret.len() > 400 || secret.contains(" ") || secret.contains("\n") {
+                s.live[i].detail = "The clipboard does not hold an API key"
+                return
+            }
+            let id = s.settings.accounts[i].id.clone()
+            ui.desktop.CredentialHost.set("Hemoglobin", id, secret) catch {
+                _ => {
+                    s.live[i].detail = "The Keychain did not save the key."
+                    return
+                }
+            }
+            s.settings.accounts[i].has_key = true
+            let _ = save_settings(m, s.settings)
+            check(h, mut s, i)
+        }
+        .DropKey(i) => {
+            let gone = try ui.desktop.CredentialHost.delete("Hemoglobin", s.settings.accounts[i].id)
+            if gone is .Err(e) && !(e is .NotFound) {
+                s.live[i].detail = "The Keychain did not remove the key"
+                return
+            }
+            // Its copy under the old name goes too, or it would come back.
+            let _ = try ui.desktop.CredentialHost.delete(OLD_NAME, s.settings.accounts[i].id)
+            s.settings.accounts[i].has_key = false
+            s.live[i].signed_in = false
+            s.live[i].detail = "Key removed"
+            let _ = save_settings(m, s.settings)
+        }
+        .SignIn(i) => {
+            let a = s.settings.accounts[i].clone()
+            s.live[i].checking = true
+            s.live[i].detail = "Finish signing in in your browser"
+            h.give(TURN_LANES, .SignIn(Account { id: a.id.clone(), name: a.name.clone(), backend: backend_of(a) }))
+        }
+        .EditName(change) => { let _ = s.new_name.apply_change(change) }
+        .EditUrl(change) => { let _ = s.new_url.apply_change(change) }
+        .AddAccount => {
+            let name = s.new_name.value.trim().clone()
+            let url = s.new_url.value.trim().clone()
+            if url.ends_with("/") { url = url[..url.len() - 1].clone() }
+            if name.is_empty() || !(url.starts_with("https://") || is_local(url)) {
+                s.note = "Enter a name and an https:// address."
+                return
+            }
+            s.settings.accounts.push(SavedAccount { id: "c${now_ms()}", name, backend: "chat", base_url: url })
+            s.live.push(Access {})
+            s.new_name.set("")
+            s.new_url.set("")
+            s.note = ""
+            let _ = save_settings(m, s.settings)
+        }
+        .Copy(i) => {
+            let .Some(t) = s.thread() else { return }
+            copy_text(s.loaded[t].rows[i].text)
+            s.note = "Copied"
+            cmds.after(std.time.millis(1500), .Loosen)
+        }
+        .CopyText(text) => {
+            copy_text(text)
+            s.note = "Copied"
+            cmds.after(std.time.millis(1500), .Loosen)
+        }
+        .OpenLink(url) => {
+            // A model writes these, so only web and mail addresses open. Others could start an app or a file.
+            let to = std.text.lower(url)
+            if to.starts_with("https://") || to.starts_with("http://") || to.starts_with("mailto:") { let _ = try ui.desktop.open_url(url) } else { s.note = "That link was not opened, because it is not a web address." }
+        }
+        .Loosen => s.note = ""
+        .Latest => s.follow = true
+        .Quit => {
+            for r in s.runs { h.stop(r.id) }
+            for r in s.runs { if !r.boss.is_empty() && s.find(r.thread) is .Some(t) { stand_down(mut s, t) } }
+            for t in s.loaded { if !t.rows.is_empty() { let _ = save_thread(m, t) } }
+            let _ = save_settings(m, s.settings)
+            cmds.quit()
+        }
+    }
+}
+
+fn clipboard_text() -> str needs { std.sys.Process } {
+    output_of(std.sys.command("/usr/bin/pbpaste")) ?? ""
+}
+
+fn copy_text(text: str) needs { std.sys.Process } {
+    let c = std.sys.spawn_io(std.sys.command("/usr/bin/pbcopy"), std.sys.SpawnOptions.piped()) catch { std.sys.IoError { .. } => return }
+    let _ = try c.write_all(text)
+    let _ = try c.close()
+}
+
+/// Saves thread `t` and moves it to the top of the list.
+fn keep(m: Machine, mut s: App, t: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let id = s.loaded[t].id.clone()
+    for i in 0..s.settings.threads.len() {
+        if s.settings.threads[i].id == id {
+            let l = s.settings.threads.remove(i) ?? break
+            l.updated = now_ms()
+            let _ = try s.settings.threads.insert(0, l)
+            break
+        }
+    }
+    if !save_thread(m, s.loaded[t]) || !save_settings(m, s.settings) { s.note = "Could not save this thread. Check free disk space." }
+}
+
+/// Applies one report from a worker.
+pub fn take_event(h: Hub, mut s: App, e: Event)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, ui.desktop.CredentialHost, ui.desktop.Host }
+{
+    match e {
+        .Models { account, ids } => {
+            let i = s.account_at(account)
+            // Keep the preferred order for known models and add any others after them.
+            let order: Vec<str> = []
+            for x in s.settings.accounts[i].models { if ids.contains(x) { order.push(x.clone()) } }
+            for x in ids { if !order.contains(x) { order.push(x.clone()) } }
+            s.settings.accounts[i].models = move order
+            if s.thread() is .Some(t) && s.loaded[t].account == account && s.loaded[t].model.is_empty() {
+                s.loaded[t].model = s.settings.accounts[i].models[0].clone()
+                relabel(mut s, t)
+            }
+            let _ = save_settings(h.sys, s.settings)
+            return
+        }
+        .SignIn { account, signed_in, detail } => {
+            let i = s.account_at(account)
+            s.live[i].signed_in = signed_in
+            s.live[i].checking = false
+            s.live[i].detail = detail.clone()
+            return
+        }
+        .Context { thread, account, used, parts } => {
+            let .Some(t) = s.find(thread) else { return }
+            for k in mut s.loaded[t].tracks { if k.account == account {
+                k.used = used
+                k.out = 0
+                k.parts = parts.clone()
+            } }
+            let _ = save_thread(h.sys, s.loaded[t])
+            return refresh(h.sys, mut s)
+        }
+        .Saved { thread, turn, tree, slow } => return take_saved(h.sys, mut s, thread, turn, tree, slow)
+        .Compared { thread, turn, changes } => {
+            take_changes(h.sys, mut s, thread, turn, changes)
+            return recheck(h.sys, mut s)
+        }
+        .Gathered { id, sources, links, whole } => {
+            begin_study(h, mut s, id, sources, links, whole)
+            return
+        }
+        .Copied { thread, cwd, why } => {
+            take_copy(h, mut s, thread, cwd, why)
+            return recheck(h.sys, mut s)
+        }
+        _ => {}
+    }
+    let run = event_run(e)
+    let at = s.runs.len()
+    for i in 0..s.runs.len() { if s.runs[i].id == run { at = i } }
+    if at == s.runs.len() { return }
+    let .Some(t) = s.find(s.runs[at].thread) else { return }
+    let k = track_of(mut s.loaded[t], s.runs[at].account)
+    match e {
+        .Text { delta, .. } => grow(mut s.loaded[t], "assistant", delta)
+        .Thinking { delta, .. } => grow(mut s.loaded[t], "thinking", delta)
+        .ToolStart { id, name, title, .. } => {
+            if tool_row(s.loaded[t], id) is .Some(i) {
+                if !title.is_empty() { s.loaded[t].rows[i].title = title.clone() }
+            } else {
+                s.loaded[t].rows.push(Row { kind: "tool", id: id.clone(), name: name.clone(), title: title.clone(), status: "running" })
+            }
+        }
+        .ToolOutput { id, delta, .. } => { if tool_row(s.loaded[t], id) is .Some(i) { s.loaded[t].rows[i].text.push(delta) } }
+        .ToolEnd { id, output, status, read, .. } => {
+            if tool_row(s.loaded[t], id) is .Some(i) {
+                s.loaded[t].rows[i].text = output.clone()
+                s.loaded[t].rows[i].read = read.clone()
+                s.loaded[t].rows[i].status = status.tag()
+                watch(mut s, t, i)
+            }
+        }
+        .Approval { id, rule, title, detail, .. } => {
+            // Nobody sees a reviewer's questions, and it has no need to do anything.
+            if is_hidden(s.runs[at].boss) { return h.answer(run, id, .Deny) }
+            if s.runs[at].asked == 0 { s.runs[at].asked = std.sys.Clock.now() }
+            s.pending.push(Pending { run, id: id.clone(), rule: rule.clone(), title: title.clone(), detail: detail.clone() })
+            let _ = try ui.desktop.notify(ui.desktop.Notification { title: "Hemoglobin needs your answer", body: title.clone() })
+        }
+        .Sent { json, .. } => {
+            s.loaded[t].tracks[k].wires.push(json.clone())
+            s.runs[at].sent += 1
+        }
+        .Told { text, .. } => s.loaded[t].tracks[k].told.push(text.clone())
+        .Session { id, .. } => {
+            s.loaded[t].tracks[k].session = id.clone()
+            s.loaded[t].tracks[k].rev = 0
+        }
+        .Spent { usage, .. } => {
+            // Claude Code adds up the whole turn here, and reports its context separately.
+            if !(backend_of(s.settings.accounts[s.account_at(s.runs[at].account)]) is .ClaudePlan) {
+                s.loaded[t].tracks[k].used = usage.input
+                s.loaded[t].tracks[k].out = usage.output
+            }
+            s.loaded[t].input += usage.input
+            s.loaded[t].cached += usage.cached
+            s.loaded[t].output += usage.output
+            let record = turn_of(s.loaded[t], s.runs[at].turn)
+            if record is .Some(i) {
+                s.loaded[t].turns[i].input += usage.input
+                s.loaded[t].turns[i].cached += usage.cached
+                s.loaded[t].turns[i].output += usage.output
+            }
+            let a = s.settings.accounts[s.account_at(s.runs[at].account)].clone()
+            if !backend_of(a).is_plan() {
+                let spent = cost_of(s.loaded[t].model, usage)
+                s.loaded[t].cost += spent
+                if record is .Some(i) { s.loaded[t].turns[i].cost += spent }
+                // An orchestrating tab shows what the whole job cost.
+                if s.find(s.runs[at].boss) is .Some(b) { s.loaded[b].cost += spent }
+            }
+        }
+        .Notice { text, error, .. } => s.loaded[t].rows.push(row(if error { "error" } else { "notice" }, text))
+        .Retry { .. } => {
+            // The provider will answer from the start, so drop the half-finished reply.
+            while !s.loaded[t].rows.is_empty() {
+                let kind = s.loaded[t].rows[s.loaded[t].rows.len() - 1].kind.clone()
+                if kind != "assistant" && kind != "thinking" { break }
+                let _ = try s.loaded[t].rows.pop()
+            }
+        }
+        .Done { ok, limit, .. } => {
+            finish(h, mut s, at, t, k, ok, limit)
+            refresh(h.sys, mut s)
+            recheck(h.sys, mut s)
+        }
+        _ => {}
+    }
+}
+
+fn event_run(e: Event) -> u64 {
+    match e {
+        .Text { run, .. } => run
+        .Thinking { run, .. } => run
+        .ToolStart { run, .. } => run
+        .ToolOutput { run, .. } => run
+        .ToolEnd { run, .. } => run
+        .Approval { run, .. } => run
+        .Sent { run, .. } => run
+        .Told { run, .. } => run
+        .Session { run, .. } => run
+        .Spent { run, .. } => run
+        .Notice { run, .. } => run
+        .Retry { run, .. } => run
+        .Done { run, .. } => run
+        .Models { .. } | .SignIn { .. } | .Context { .. } | .Saved { .. } | .Compared { .. } | .Copied { .. } | .Gathered { .. } => 0
+    }
+}
+
+fn finish(h: Hub, mut s: App, at: u64, t: u64, k: u64, ok: bool, limit: bool)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, ui.desktop.CredentialHost, ui.desktop.Host }
+{
+    let run = s.runs[at].id
+    let boss = s.runs[at].boss.clone()
+    let id = s.loaded[t].id.clone()
+    let sent = s.runs[at].sent
+    let took = std.sys.Clock.now() - s.runs[at].began
+    let record = s.runs[at].clone()
+    let _ = try s.runs.remove(at)
+    s.pending.retain({ p => p.run != run })
+    if boss == REVIEWER { return end_review(h.sys, mut s, t, ok) }
+    if boss == SURVEYOR { return finish_study(h, mut s, t, ok, h.stopped(run)) }
+    if boss == FLOW_WRITER { return end_draft(h.sys, mut s, t, ok && !h.stopped(run)) }
+    for r in mut s.loaded[t].rows { if r.status == "running" { r.status = "failed" } }
+    s.loaded[t].tracks[k].rev += 1
+    let halted = h.stopped(run)
+    learn(h.sys, mut s, t, k, ok && !halted)
+    let plan: Option<str> = .None
+    if ok && !halted && boss.is_empty() && s.crew_of(id).is_some() { plan = take_block(mut s.loaded[t], FENCE) }
+    if ok { s.loaded[t].tracks[k].synced = s.loaded[t].rows.len() } else if sent == 1 {
+        // The request never got an answer, so take it back and let a retry start clean.
+        let _ = try s.loaded[t].tracks[k].wires.pop()
+    }
+    // An unanswered turn may not have carried its notes across, so the next one tells them again.
+    if !ok || halted { s.loaded[t].tracks[k].memory = "" }
+    end_turn(h, mut s, t, record, if halted { "stopped" } else if limit { "limit" } else if ok { "ok" } else { "failed" })
+    if s.loaded[t].id == s.current { s.ran_out = limit }
+    if !boss.is_empty() { stand_down(mut s, t) }
+    // Anything typed after the model's last step starts the next turn.
+    let late = h.take_steer(run)
+    if plan is .Some(p) {
+        follow_plan(h, mut s, t, p, late)
+        keep(h.sys, mut s, t)
+        return advance(h, mut s)
+    }
+    // A helper leaves the thread list in order, so the thread still opens on its lead.
+    if boss.is_empty() { keep(h.sys, mut s, t) } else { let _ = save_thread(h.sys, s.loaded[t]) }
+    if ok && !halted && !late.is_empty() {
+        let text = std.text.join(late, "\n\n")
+        for note in late {
+            for i in 0..s.loaded[t].rows.len() {
+                if s.loaded[t].rows[i].kind == "user" && s.loaded[t].rows[i].text == note {
+                    let _ = try s.loaded[t].rows.remove(i)
+                    break
+                }
+            }
+        }
+        s.loaded[t].tracks[k].synced = s.loaded[t].rows.len()
+        s.loaded[t].rows.push(row("user", text))
+        if boss.is_empty() { return launch(h, mut s, t) }
+        let next = send(h, mut s, t, text, "", boss)
+        helper_done(h, mut s, run, t, false, next)
+        return advance(h, mut s)
+    }
+    let title = s.loaded[t].title.clone()
+    if boss.is_empty() {
+        if s.crew_of(id) is .Some(c) {
+            took = std.sys.Clock.now() - s.crews[c].began
+            let _ = try s.crews.remove(c)
+        }
+    } else { helper_done(h, mut s, run, t, ok, 0) }
+    if boss.is_empty() && !halted { notice(h.sys, mut s, t, record.turn) }
+    advance(h, mut s)
+    if took > 20_000_000_000 && boss.is_empty() {
+        let _ = try ui.desktop.notify(ui.desktop.Notification { title: if ok { "Finished" } else { "Stopped with an error" }, body: title })
+    }
+}

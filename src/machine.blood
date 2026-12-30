@@ -1,0 +1,67 @@
+/// What Hemoglobin needs to know about this Mac, read once at launch so workers never touch the
+/// process environment.
+namespace hemoglobin
+
+pub struct Machine {
+    pub home: str
+    /// Hemoglobin's own folder for threads, accounts and memory.
+    pub data: str
+    pub tmp: str
+    pub path: str
+    /// Environment for commands, without provider keys or other agents' settings.
+    pub env: Vec<str>
+    /// Extra settings for the plan programs, used by tests to point them at a local stand-in.
+    pub test_env: Vec<str>
+}
+
+pub fn Machine.read() -> Machine needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let env: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() {
+        if k.starts_with("ANTHROPIC_") || k.starts_with("OPENAI_") || k.starts_with("CLAUDE") || k.starts_with("CODEX_") || k.starts_with("HEMOGLOBIN_") { continue }
+        // Keys kept in the environment are not for a model that can print it.
+        let name = std.text.lower(k)
+        if ["token", "secret", "password", "passwd", "api_key", "apikey", "access_key", "private_key", "credential"].any({ w => name.contains(w) }) { continue }
+        env.push("$k=$v")
+    }
+    let test_env: Vec<str> = []
+    if std.sys.Env.var("HEMOGLOBIN_TEST_ENV") is .Some(extra) { for kv in extra.lines() { test_env.push(kv.clone()) } }
+    Machine {
+        data: std.sys.Env.var("HEMOGLOBIN_DATA") ?? std.path.join(home, "Library/Application Support/Hemoglobin")
+        tmp: std.sys.Env.var("TMPDIR") ?? "/private/tmp"
+        path: std.sys.Env.var("PATH") ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+        home, env, test_env
+    }
+}
+
+/// The work area for threads that are not about a folder. It sits beside Hemoglobin's own folder, not in
+/// it, because the agent may not open that one.
+pub fn Machine.loose(m: Machine) -> str needs { std.sys.Fs } { real_path(m, "/", "${m.data} Files") }
+
+/// Where to find a program. Apps opened from Finder get a bare `PATH`, so the usual install
+/// folders are checked first.
+pub fn Machine.program(m: Machine, name: str) -> Option<str> needs { std.sys.Fs } {
+    let dirs = [
+        std.path.join(m.home, ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin",
+        std.path.join(m.home, ".bun/bin"), std.path.join(m.home, ".npm-global/bin"),
+    ]
+    for d in dirs {
+        let at = std.path.join(d, name)
+        if std.sys.Fs.exists(at) ?? false { return .Some(at) }
+    }
+    for d in m.path.split(":") {
+        let at = std.path.join(d, name)
+        if std.sys.Fs.exists(at) ?? false { return .Some(at) }
+    }
+    .None
+}
+
+/// What a program prints, or nothing when it cannot be started. Commands do not keep their
+/// output unless asked to, so anything that reads a program's answer goes through here.
+pub fn output_of(cmd: std.sys.Command) -> Option<str> needs { std.sys.Process } {
+    let c = cmd.clone()
+    c.stdout = .Capture
+    c.stderr = .Null
+    let out = std.sys.Process.run_status(c) catch { std.sys.IoError { .. } => return .None }
+    .Some(out.stdout)
+}

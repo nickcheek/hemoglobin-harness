@@ -1,0 +1,431 @@
+/// What a model is sent with the next message, piece by piece, and what the user left out of it.
+namespace hemoglobin
+
+/// What Hemoglobin says when a plan program shortened its own history.
+pub const COMPACTED: str = "Earlier conversation was replaced by a summary to save room."
+const MAX_PIN: u64 = 60_000
+
+@derive(Copy, Eq)
+pub enum Place { Sent, LeftOut, Summarised, Cut }
+
+pub struct Slice {
+    pub group: str
+    /// What turns it on or off, or empty when it cannot be left out.
+    pub key: str = ""
+    pub title: str
+    pub text: str = ""
+    pub tokens: u64 = 0
+    pub place: Place = .Sent
+}
+
+pub struct Sheet {
+    pub pieces: Vec<Slice> = []
+    /// Estimated tokens in the next request, before the words the user is about to type.
+    pub total: u64 = 0
+    /// How much of that the provider has seen, and may charge less for.
+    pub known: u64 = 0
+    /// The size of the last request, as the provider counted it.
+    pub used: u64 = 0
+    /// Whether the provider's own count was used to correct the estimates.
+    pub measured: bool = false
+    pub cost: u64 = 0
+    pub cost_uncached: u64 = 0
+}
+
+/// Roughly how many tokens a text takes.
+fn guess(text: str) -> u64 { (text.len() * 3 + 9) / 10 }
+
+/// A note file by its headings, so parts of it can be switched off. Headings inside code do not count.
+pub fn sections(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let (title, body, fenced) = ("Opening", "", false)
+    for l in text.lines() {
+        if l.trim_start().starts_with("```") { fenced = !fenced }
+        if !fenced && l.starts_with("#") && l.contains("# ") {
+            if !body.trim().is_empty() { out.push((title.clone(), body.clone())) }
+            title = l.trim().clone()
+            body = ""
+        }
+        body.push("$l\n")
+    }
+    if !body.trim().is_empty() { out.push((title, body)) }
+    out
+}
+
+/// The project's own instructions, from the top of the project and from the folder itself.
+pub fn note_files(m: Machine, cwd: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    let root = folder_root(m, cwd)
+    let dirs: Vec<str> = [root.clone()]
+    if root != cwd { dirs.push(cwd.clone()) }
+    for dir in dirs {
+        for name in ["AGENTS.md", "CLAUDE.md"] {
+            // A link could make this any file on the Mac, so it must really be in the project.
+            let real = real_path(m, "/", std.path.join(dir, name))
+            if !inside(real_path(m, "/", root), real) || holds_keys(m, real) { continue }
+            let text = std.sys.Fs.read_text(real) ?? ""
+            if text.trim().is_empty() { continue }
+            let at = if dir == cwd { name.clone() } else { std.path.join(dir, name) }
+            out.push((at, text[..text.floor_char_boundary(std.num.min(text.len(), 40_000))].clone()))
+            break
+        }
+    }
+    out
+}
+
+pub fn part(name: str, body: str) -> str { "\n<part name=${q(name)}>\n${body.trim()}\n</part>\n" }
+
+/// The project's instructions without the sections the user switched off.
+pub fn project_notes(m: Machine, cwd: str, muted: Vec<str>) -> str needs { std.sys.Fs } {
+    let out = ""
+    for (name, text) in note_files(m, cwd) {
+        let kept = ""
+        for (title, body) in sections(text) { if !muted.contains("notes:$name:$title") { kept.push(body) } }
+        if !kept.trim().is_empty() { out.push(part("Project notes from $name", kept)) }
+    }
+    out
+}
+
+/// The files the user pinned, when they differ from what the conversation has. `seen` becomes what it knows.
+pub fn pinned(m: Machine, pins: Vec<str>, mut seen: str) -> str needs { std.sys.Fs } {
+    if pins.is_empty() { return "" }
+    let out = ""
+    for p in pins {
+        let text = pin_text(m, p)
+        out.push(part("Pinned file $p", text))
+    }
+    let now = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(out)))[..16].clone()
+    if seen == now { return "" }
+    let again = !seen.is_empty()
+    seen = now
+    if again { "\nPinned files have changed. These replace the earlier copies.\n$out" } else { "\nThe user pinned these files for you to keep in mind.\n$out" }
+}
+
+/// Files that usually hold keys, wherever they are.
+pub fn holds_keys(m: Machine, path: str) -> bool {
+    let name = std.text.lower(std.path.file_name(path) ?? "")
+    let sample = [".example", ".sample", ".template"].any({ e => name.ends_with(e) })
+    is_secret(m, path) || ((name == ".env" || name.starts_with(".env.")) && !sample) || name == ".netrc" || name == ".npmrc" || name.starts_with("id_rsa") || name.starts_with("id_ed25519")
+        || [".pem", ".key", ".p12", ".pfx", ".p8", ".keychain-db"].any({ e => name.ends_with(e) })
+}
+
+fn pin_text(m: Machine, path: str) -> str needs { std.sys.Fs } {
+    if holds_keys(m, path) || holds_keys(m, real_path(m, "/", path)) { return "(Hemoglobin does not send this file, because it may hold keys or private data.)" }
+    let text = std.sys.Fs.read_text(path) ?? return "(This file is missing or is not text.)"
+    if text.len() > MAX_PIN { "${text[..text.floor_char_boundary(MAX_PIN)].clone()}\n(The rest was left out. The file has ${text.len()} bytes.)" } else { text }
+}
+
+fn plain_title(title: str) -> str { if title.starts_with("#") { title[(std.text.find(title, " ") ?? 0)..].trim().clone() } else { title.clone() } }
+
+/// Takes the parts out of the context placed ahead of the user's words, and returns those words.
+fn split_context(text: str, mut parts: Vec<(str, str)>) -> str {
+    if !text.starts_with("<context>\n") { return text.clone() }
+    let end = std.text.find(text, "\n</context>\n\n") ?? return text.clone()
+    let rest = text[10..end].clone()
+    let loose = ""
+    while (try std.text.find(rest, "<part name=\"")) is .Ok(at) {
+        let stop = std.text.find(rest, "\n</part>") ?? break
+        if stop < at { break }
+        let open = rest[at + 12..stop].clone()
+        let q_at = std.text.find(open, "\">\n") ?? break
+        loose.push(rest[..at])
+        let name = open[..q_at].clone()
+        let body = open[q_at + 3..].clone()
+        parts.push((name, body))
+        rest = rest[stop + 8..].clone()
+    }
+    loose.push(rest)
+    if !loose.trim().is_empty() { parts.push(("Time, folder and mode", loose.trim().clone())) }
+    text[end + 13..].clone()
+}
+
+/// Adds what Hemoglobin told a model about the project and the user. Earlier conversation is listed message by message instead.
+fn add_told(mut out: Vec<Slice>, parts: Vec<(str, str)>) {
+    for (name, body) in parts {
+        if name == RETOLD { continue }
+        let group = if name.starts_with("Pinned file ") { "Pinned files" } else if name.starts_with("Project notes") { "Project notes" } else if name == "Time, folder and mode" { "Instructions" } else { "Memory and rules" }
+        out.push(Slice { group, title: name.clone(), text: body.clone(), tokens: guess(body) })
+    }
+}
+
+pub const RETOLD: str = "Earlier conversation"
+
+fn row_group(r: Row) -> str {
+    match r.kind {
+        "user" => "Your messages"
+        "assistant" => "Replies"
+        _ => {
+            let n = std.text.lower(r.name)
+            if n == "read_file" || n == "read" { "Files read" } else { "Tool results" }
+        }
+    }
+}
+
+pub fn first_line(text: str) -> str {
+    let t = text.trim()
+    let line = t[..std.text.find(t, "\n") ?? t.len()].clone()
+    line[..line.floor_char_boundary(std.num.min(line.len(), 160))].clone()
+}
+
+fn row_piece(r: Row, i: u64, text: str) -> Slice {
+    let title = if r.kind == "tool" { if r.title.is_empty() { r.name.clone() } else { r.title.clone() } } else { first_line(r.text) }
+    Slice { group: row_group(r), key: "row:$i", title, text: text.clone(), tokens: guess(text) + guess(r.title), place: if r.off { .LeftOut } else { .Sent } }
+}
+
+/// Finds the transcript row a sent message belongs to, so it can be left out.
+fn owner(rows: Vec<Row>, mut taken: Vec<u64>, kind: str, id: str, text: str) -> Option<u64> {
+    let start = first_line(text)
+    for i in 0..rows.len() {
+        if rows[i].kind != kind || taken.contains(i) { continue }
+        let same = if kind == "tool" { rows[i].mark == id || rows[i].id == id } else if kind == "user" { text.trim().ends_with(rows[i].text.trim()) } else { first_line(rows[i].text) == start }
+        if !same { continue }
+        taken.push(i)
+        return .Some(i)
+    }
+    .None
+}
+
+/// Plain text inside a message's content, whatever the dialect. Pictures are counted, not shown.
+fn content_text(v: std.json.Value) -> (str, u64) {
+    if v.as_str() is .Some(s) { return (s.clone(), guess(s)) }
+    let (text, extra) = ("", 0u64)
+    for i in 0..v.len() {
+        let .Some(b) = v.at_view(i) else { continue }
+        let kind = jstr(b, "type")
+        if kind.contains("image") {
+            extra += 1500
+            text.push("[picture]\n")
+        } else { text.push(jstr(b, "text")) }
+    }
+    (text, guess(text) + extra)
+}
+
+struct Reading { pieces: Vec<Slice> = [], taken: Vec<u64> = [] }
+
+fn read_user(mut r: Reading, rows: Vec<Row>, text: str) {
+    let parts: Vec<(str, str)> = []
+    let said = split_context(text, mut parts)
+    add_told(mut r.pieces, parts)
+    let at = owner(rows, mut r.taken, "user", "", said)
+    r.pieces.push(Slice { group: "Your messages", key: if at is .Some(i) { "row:$i" } else { "" }, title: if at is .Some(i) { first_line(rows[i].text) } else { first_line(said) }, text: said, tokens: guess(said) })
+}
+
+fn read_result(mut r: Reading, rows: Vec<Row>, id: str, body: std.json.Value) {
+    let (text, tokens) = content_text(body)
+    let at = owner(rows, mut r.taken, "tool", id, "")
+    let p = Slice { group: "Tool results", title: first_line(text), text, tokens }
+    if at is .Some(i) {
+        p.group = row_group(rows[i])
+        p.key = "row:$i"
+        if !rows[i].title.is_empty() { p.title = rows[i].title.clone() }
+    }
+    r.pieces.push(p)
+}
+
+fn read_reply(mut r: Reading, rows: Vec<Row>, text: str) {
+    if text.trim().is_empty() { return }
+    let at = owner(rows, mut r.taken, "assistant", "", text)
+    r.pieces.push(Slice { group: "Replies", key: if at is .Some(i) { "row:$i" } else { "" }, title: first_line(text), text: text.clone(), tokens: guess(text) })
+}
+
+/// Reads one message exactly as it was sent to an API.
+fn read_wire(mut r: Reading, rows: Vec<Row>, wire: str) {
+    let v = jparse(wire)
+    let content = jget(v, "content")
+    match jstr(v, "type") {
+        "function_call" => return r.pieces.push(Slice { group: "Tool calls", title: jstr(v, "name"), text: jstr(v, "arguments"), tokens: guess(jstr(v, "arguments")) + 12 })
+        "function_call_output" => return read_result(mut r, rows, jstr(v, "call_id"), jget(v, "output"))
+        "reasoning" => {
+            let (text, _) = content_text(jget(v, "summary"))
+            // The reasoning itself is sent back encrypted, at about four characters to three bytes.
+            return r.pieces.push(Slice { group: "Thinking", title: "Thinking, encrypted", text, tokens: jstr(v, "encrypted_content").len() / 6 })
+        }
+        _ => {}
+    }
+    let role = jstr(v, "role")
+    if role == "tool" { return read_result(mut r, rows, jstr(v, "tool_call_id"), content) }
+    let blocks = role == "user" && content.len() > 0 && jstr(content.at_view(0) ?? .Null, "type") == "tool_result"
+    if role == "user" && !blocks {
+        let (text, _) = content_text(content)
+        return read_user(mut r, rows, text)
+    }
+    if content.as_str() is .Some(text) { read_reply(mut r, rows, text) }
+    let calls = jget(v, "tool_calls")
+    for i in 0..calls.len() {
+        let f = jget(calls.at_view(i) ?? .Null, "function")
+        r.pieces.push(Slice { group: "Tool calls", title: jstr(f, "name"), text: jstr(f, "arguments"), tokens: guess(jstr(f, "arguments")) + 12 })
+    }
+    if content.as_str().is_some() { return }
+    for i in 0..content.len() {
+        let .Some(b) = content.at_view(i) else { continue }
+        match jstr(b, "type") {
+            "text" | "output_text" => if role == "user" { read_user(mut r, rows, jstr(b, "text")) } else { read_reply(mut r, rows, jstr(b, "text")) }
+            "tool_result" => read_result(mut r, rows, jstr(b, "tool_use_id"), jget(b, "content"))
+            "thinking" | "redacted_thinking" => {
+                let size = jstr(b, "signature").len() / 6
+                r.pieces.push(Slice { group: "Thinking", title: "Thinking", text: jstr(b, "thinking"), tokens: std.num.max(size, guess(jstr(b, "thinking"))) })
+            }
+            "compaction" => {
+                // The provider reads nothing from before its own summary.
+                for p in mut r.pieces { p.place = .Summarised }
+                let (text, tokens) = content_text(jget(b, "content"))
+                r.pieces.push(Slice { group: "Replies", title: "Summary of the earlier conversation", text, tokens })
+            }
+            "tool_use" | "server_tool_use" => {
+                let input = jget(b, "input").encode()
+                r.pieces.push(Slice { group: "Tool calls", title: jstr(b, "name"), text: input, tokens: guess(input) + 12 })
+            }
+            _ => {
+                let raw = b.encode()
+                r.pieces.push(Slice { group: "Tool results", title: "Web results", text: raw, tokens: guess(raw) / 2 })
+            }
+        }
+    }
+}
+
+/// Whether row `i` is in the account's own history rather than retold to it.
+fn is_native(rows: Vec<Row>, from: u64, account: str, i: u64) -> bool {
+    if i < from { return false }
+    let n = i + 1
+    while n > 0 {
+        n -= 1
+        if rows[n].kind == "user" { return rows[n].by == account }
+    }
+    false
+}
+
+/// Everything the next message in thread `t` will carry.
+pub fn inspect(m: Machine, settings: Settings, t: Thread) -> Sheet needs { std.sys.Fs, std.sys.Clock } {
+    let job = draft_job(m, settings, t, "")
+    let b = job.account.backend
+    let track = track_for(t, job.rules)
+    let begun = !track.wires.is_empty() || !track.session.is_empty()
+    let r = Reading {}
+    let sheet = Sheet { used: track.used }
+
+    // What the provider has already been sent.
+    if b.is_plan() {
+        for text in track.told {
+            let parts: Vec<(str, str)> = []
+            let _ = split_context(text, mut parts)
+            add_told(mut r.pieces, parts)
+        }
+    } else { for w in track.wires { read_wire(mut r, t.rows, w) } }
+    // Only so much is retold, newest first.
+    let oldest: u64 = 0
+    let size: u64 = 0
+    for back in 0..t.rows.len() {
+        let i = t.rows.len() - 1 - back
+        if t.rows[i].off || (begun && is_native(t.rows, track.from, track.account, i)) || !["user", "assistant", "tool"].any({ k => k == t.rows[i].kind }) { continue }
+        size += retold_text(t.rows[i]).len() + t.rows[i].title.len() + 20
+        if size > RETELL_MOST {
+            oldest = i + 1
+            break
+        }
+    }
+    let shown: Vec<Slice> = []
+    for i in 0..t.rows.len() {
+        let row = t.rows[i].clone()
+        if row.kind == "notice" && row.text == COMPACTED && is_native(t.rows, track.from, track.account, i) {
+            for p in mut shown { if p.place is .Sent { p.place = .Summarised } }
+            for p in mut r.pieces { p.place = .Summarised }
+            shown.push(Slice { group: "Replies", title: "Summary of the earlier conversation", text: "The plan program wrote this summary and does not show it." })
+        }
+        if row.kind != "user" && row.kind != "assistant" && row.kind != "tool" { continue }
+        if begun && is_native(t.rows, track.from, track.account, i) {
+            if b.is_plan() && i < track.synced { shown.push(row_piece(row, i, row.text)) }
+            continue
+        }
+        let p = row_piece(row, i, retold_text(row))
+        if i < oldest && p.place is .Sent { p.place = .Cut }
+        shown.push(p)
+    }
+    r.pieces.append_move(move shown)
+    let sent: u64 = 0
+    for p in r.pieces { if p.place is .Sent { sent += p.tokens } }
+
+    let fixed: Vec<Slice> = []
+    if b.is_plan() {
+        let name = if b is .ClaudePlan { "Claude Code" } else { "Codex" }
+        for x in track.parts { fixed.push(Slice { group: "Instructions", title: "$name: ${x.name}", text: "$name adds this itself. Hemoglobin is told its size, not its words.", tokens: x.tokens }) }
+        if track.parts.is_empty() && track.used + track.out > sent {
+            fixed.push(Slice { group: "Instructions", title: "$name’s own instructions, tools and thinking", text: "What $name counted beyond the pieces Hemoglobin knows about. Hemoglobin cannot see its words.", tokens: track.used + track.out - sent })
+        }
+    } else {
+        fixed.push(Slice { group: "Instructions", title: "Hemoglobin’s instructions", text: PROMPT, tokens: guess(PROMPT) })
+        for d in tool_defs() { fixed.push(Slice { group: "Tools", title: d.name.clone(), text: "${d.about}\n\n${d.schema}", tokens: guess(d.about) + guess(d.schema) + 10 }) }
+        if job.rules.outside != "deny" && !(b is .Chat) { fixed.push(Slice { group: "Tools", title: "Web tools run by the provider", text: "The provider supplies these and their description.", tokens: 1200 }) }
+    }
+    for p in fixed { sent += p.tokens }
+
+    // The provider's own count corrects the guesses, but only where Hemoglobin can see everything sent.
+    if !b.is_plan() && begun && track.used > 0 && sent > 0 {
+        let real = track.used + track.out
+        let (up, down) = if real > sent * 4 { (4u64, 1u64) } else if real * 4 < sent { (1u64, 4u64) } else { (real, sent) }
+        for p in mut r.pieces { p.tokens = p.tokens * up / down }
+        for p in mut fixed { p.tokens = p.tokens * up / down }
+        sheet.measured = true
+    }
+    if b.is_plan() { sheet.measured = track.used > 0 }
+    let old: u64 = 0
+    for p in fixed { old += p.tokens }
+    for p in r.pieces { if p.place is .Sent { old += p.tokens } }
+
+    // What is new to the provider with this message.
+    let next: Vec<Slice> = []
+    let parts: Vec<(str, str)> = []
+    let _ = split_context(preamble(m, job, !begun), mut parts)
+    add_told(mut next, parts)
+    let new: u64 = 0
+    for p in next { new += p.tokens }
+    sheet.pieces = move fixed
+    sheet.pieces.append_move(move next)
+    sheet.pieces.append_move(move r.pieces)
+
+    // Switched-off instructions stay listed so they can be switched on again.
+    for key in t.muted { sheet.pieces.push(Slice { group: "Left out", key: key.clone(), title: muted_title(m, t.cwd, key), place: .LeftOut }) }
+
+    sheet.total = old + new
+    sheet.known = if begun { std.num.min(old, track.used + track.out) } else { 0 }
+    if !b.is_plan() {
+        sheet.cost = cost_of(t.model, Usage { input: sheet.total, cached: sheet.known })
+        sheet.cost_uncached = cost_of(t.model, Usage { input: sheet.total })
+    }
+    sheet
+}
+
+/// The switches for instructions: each section of the project's notes and each thing remembered.
+pub fn switches(m: Machine, t: Thread) -> Vec<Slice> needs { std.sys.Fs } {
+    let out: Vec<Slice> = []
+    for (name, text) in note_files(m, t.cwd) { for (title, body) in sections(text) {
+        out.push(Slice { group: name.clone(), key: "notes:$name:$title", title: plain_title(title), text: body.clone(), tokens: guess(body) })
+    } }
+    for n in load_book(m, "").notes { out.push(Slice { group: "About you", key: "you:${n.id}", title: first_line(n.text), text: n.text.clone(), tokens: guess(n.text) + 3 }) }
+    if t.cwd != m.loose() {
+        let b = load_book(m, project_root(m, t.cwd))
+        for n in b.notes { out.push(Slice { group: "Project memory", key: "memory:${n.id}", title: first_line(n.text), text: n.text.clone(), tokens: guess(n.text) + 5 }) }
+        if b.learn { out.push(Slice { group: "Project memory", key: "learn", title: "How to add to project memory", text: HOW_TO_LEARN, tokens: guess(HOW_TO_LEARN) }) }
+    }
+    for p in mut out { if t.muted.contains(p.key) { p.place = .LeftOut } }
+    out
+}
+
+fn muted_title(m: Machine, cwd: str, key: str) -> str needs { std.sys.Fs } {
+    if key.starts_with("notes:") { return key[6..].clone() }
+    if key == "learn" { return "How to add to project memory" }
+    let mine = key.starts_with("you:")
+    let id = key[if mine { 4u64 } else { 7u64 }..].clone()
+    for n in load_book(m, if mine { "" } else { project_root(m, cwd) }).notes { if n.id == id { return first_line(n.text) } }
+    "A note that is gone"
+}
+
+/// The next request to an API exactly as it would go out, with no words from the user yet.
+pub fn exact_request(m: Machine, settings: Settings, t: Thread, words: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let job = draft_job(m, settings, t, words)
+    let first = job.wires.is_empty() && job.session.is_empty()
+    let ask = "${preamble(m, job, first)}${job.prompt}"
+    if job.account.backend.is_plan() { return ask }
+    let wires = job.wires.clone()
+    wires.push(wire_user(job.account.backend, ask))
+    request_body(job.account.backend, job.model, job.effort, wires, "", true, job.rules.outside != "deny")
+}

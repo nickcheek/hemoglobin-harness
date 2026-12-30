@@ -1,0 +1,119 @@
+namespace hemoglobin
+
+fn did(name: str, title: str, text: str, status: str) -> Row { Row { kind: "tool", name: name.clone(), title: title.clone(), text: text.clone(), status: status.clone() } }
+
+fn studied(rows: Vec<Row>, known: bool, changes: Vec<Change>) -> Report {
+    let t = Thread { id: "t", cwd: "/p", account: "a", rows: rows.clone() }
+    study(t, 0, rows.len(), known, changes)
+}
+
+fn found(r: Report, words: str) -> bool { r.findings.any({ f => f.title.contains(words) }) }
+
+test "a failing step run again unchanged is a loop, and one worked on is not" {
+    let bad = did("shell", "npm test", "Error: cannot find module x\n[exit code 1]", "failed")
+    let loop_rows: Vec<Row> = [row("user", "Fix it"), bad.clone(), did("read_file", "a.js", "1 lines", "ok"), bad.clone(), bad.clone()]
+    let r = studied(loop_rows, false, [])
+    assert found(r, "Repeated a failing step 3 times") && r.troubles() == 1 && r.steps[2].worth is .Failed
+    let t = Thread { id: "t", cwd: "/p", account: "a", rows: loop_rows }
+    assert stuck(t, 1) == 1 && stuck(t, 4) == 3
+
+    let fixed = studied([row("user", "Fix a.js"), bad.clone(), did("edit_file", "a.js", "- x\n+ y", "ok"), did("shell", "npm test", "ok", "ok"), row("assistant", "Fixed a.js. All tests pass.")], true, [Change { path: "a.js", added: 1, removed: 1 }])
+    assert fixed.findings.is_empty()
+    assert fixed.steps[0].worth is .Helped && fixed.steps[1].worth is .Helped && fixed.steps[2].why == "Checked the work"
+
+    let same = studied([row("user", "Go"), did("shell", "a one", "Error: the disk is full", "failed"), did("shell", "b two", "Error: the disk is full", "failed"), did("shell", "c three", "Error: the disk is full", "failed")], false, [])
+    assert found(same, "3 different attempts met the same error")
+    // Codex wraps its commands in a shell, and the same command is still the same.
+    let wrapped = studied([row("user", "Go"), did("shell", "/bin/zsh -lc 'cat a.txt'", "x", "ok"), did("shell", "cat a.txt", "x", "ok")], false, [])
+    assert wrapped.steps[1].worth is .Wasted && found(wrapped, "Did the same thing again")
+}
+
+test "claims are checked against what was really run" {
+    let edit = did("edit_file", "a.js", "+ y", "ok")
+    let open = did("read_file", "a.js", "1 lines", "ok")
+    let done: Vec<Change> = [Change { path: "a.js" }]
+    assert found(studied([row("user", "Fix a.js"), open.clone(), edit.clone(), row("assistant", "Fixed a.js. All tests pass.")], true, done), "nothing behind it")
+    assert !found(studied([row("user", "Fix a.js"), open.clone(), edit.clone(), row("assistant", "Fixed a.js. I have not run the tests, but they should pass.")], true, done), "nothing behind it")
+    assert found(studied([row("user", "Fix a.js"), edit.clone(), did("shell", "npm test", "1 failing", "failed"), row("assistant", "The tests pass now.")], true, done), "does not support")
+    assert found(studied([row("user", "Fix a.js"), did("shell", "npm test", "ok", "ok"), edit.clone(), row("assistant", "The build is clean and tests pass.")], true, done), "Changed after the last check")
+    assert !found(studied([row("user", "Is it on?"), open.clone(), row("assistant", "I confirmed that it is on.")], false, []), "nothing behind it")
+    assert found(studied([row("user", "Is it on?"), row("assistant", "It probably is.")], false, []), "Rests on 1 assumption")
+}
+
+test "file changes are compared with the request and the reply" {
+    let rows: Vec<Row> = [row("user", "Rename the button in ui.js"), did("edit_file", "ui.js", "+ y", "ok"), did("edit_file", "other.js", "+ z", "ok"), row("assistant", "Renamed it.")]
+    let r = studied(rows, true, [Change { path: "ui.js" }, Change { path: "pack.lock" }])
+    assert found(r, "1 changed file not mentioned") && found(r, "Changed a file it had not opened") && found(r, "came to nothing") && r.steps[1].worth is .Wasted
+    assert found(studied([row("user", "Explain ui.js. Do not change anything."), did("edit_file", "ui.js", "+ y", "ok"), row("assistant", "ui.js done")], true, [Change { path: "ui.js" }]), "asked not to")
+}
+
+test "a step helped if something it found is used later" {
+    let r = studied([
+        row("user", "Why is it slow?")
+        Row { kind: "tool", name: "read_file", title: "src/db.ts", text: "2 lines", read: "const maxPoolSize = 1\nfoo", status: "ok" }
+        did("read_file", "README.md", "9 lines", "ok")
+        row("assistant", "Because maxPoolSize is 1.")
+    ], false, [])
+    assert r.steps[0].worth is .Helped && r.steps[0].why.contains("maxPoolSize") && r.steps[1].worth is .Unclear
+}
+
+test "a turn runs to the next request, and includes words added on the way" {
+    let t = Thread { id: "t", cwd: "/", account: "a", turns: [Turn { id: "1" }, Turn { id: "2" }], rows: [
+        row("user", "old"), row("assistant", "x"), Row { kind: "user", text: "a", mark: "1" }, row("user", "more"), Row { kind: "user", text: "b", mark: "2" }
+    ] }
+    let s = stretches(t)
+    assert s.len() == 3 && s[0].id.is_empty() && s[1].from == 2 && s[1].to == 4 && s[2].id == "2" && s[2].to == 5
+}
+
+test "closing a try on another model moves its copy to the Trash, and scores add up" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("hemoglobin")?
+        defer std.test.TempDir.close_quiet(move d)
+        let m = Machine { home: d.path().clone(), data: std.path.join(d.path(), "data"), ..Machine.read() }
+        std.sys.Fs.make_dir_all(std.path.join(d.path(), ".Trash"))?
+        let copy = std.path.join(copies_dir(m), "t5")
+        std.sys.Fs.make_dir_all(std.path.join(copy, "work"))?
+        let s = App.start(m)
+        s.settings.threads.push(Listing { id: "t5", title: "x", cwd: std.path.join(copy, "work") })
+        assert discard(m, mut s, "t5")
+        assert !std.sys.Fs.exists(copy)? && std.sys.Fs.exists(std.path.join(d.path(), ".Trash/Hemoglobin copy t5/work"))?
+        // Nothing else can be moved away by an odd id.
+        assert !discard(m, mut s, "../data")
+        assert std.sys.Fs.exists(copies_dir(m))?
+    }
+    let list: Vec<Score> = [
+        Score { turn: "1", account: "a", model: "m", took: 9, end: "ok", troubles: 2, met: "no" }
+        Score { turn: "2", account: "a", model: "m", took: 1, end: "stopped" }
+        Score { turn: "3", account: "a", model: "m", took: 5, end: "failed", met: "yes", rating: "good" }
+        Score { turn: "4", account: "b", model: "m", end: "ok" }
+    ]
+    let r = standings(list)
+    assert r.len() == 2 && r[0].turns == 3 && r[0].judged == 2 && r[0].done == 1 && r[0].troubles == 1 && r[0].reviewed == 2 && r[0].met == 1 && r[0].good == 1 && r[0].times[1] == 5
+}
+
+test "a review is read with made-up parts left out" {
+    let r = read_review(r#"{"met":"mostly","summary":"Fine.","points":[{"kind":"drift","what":"Wandered.","steps":[2,"x"]},{"kind":"loop"}],"steps":[{"step":1,"useful":true},{"useful":true}]}"#, "m", 3)
+    assert r.met.is_empty() && r.summary == "Fine." && r.points.len() == 1 && r.points[0].steps.len() == 1 && r.steps.len() == 1
+    assert read_review("not json", "m", 0).summary.is_empty()
+}
+
+test "steps from Claude Code and Codex are read like Hemoglobin's own" {
+    let done: Vec<Change> = [Change { path: "src/a.js" }]
+    let claude = studied([
+        row("user", "Fix src/a.js")
+        did("Bash", "npm test", "Exit code 1\nError: add is wrong", "failed")
+        did("Bash", "npm test", "Exit code 1\nError: add is wrong", "failed")
+        did("Read", "/p/src/a.js", "return a - b", "ok")
+        did("Edit", "/p/src/a.js", "The file has been updated.", "ok")
+        row("assistant", "Fixed src/a.js. All tests pass.")
+    ], true, done)
+    assert found(claude, "Repeated a failing step 2 times") && found(claude, "does not support") && claude.steps[3].worth is .Helped && claude.steps[2].worth is .Helped
+    let codex = studied([
+        row("user", "Fix src/a.js")
+        did("shell", "/bin/zsh -lc 'cat src/a.js'", "return a - b", "ok")
+        did("edit_file", "/p/src/a.js, /p/src/b.js", "x", "ok")
+        did("shell", "/bin/zsh -lc 'npm test'", "ok", "ok")
+        row("assistant", "Fixed src/a.js. All tests pass.")
+    ], true, done)
+    assert codex.troubles() == 0 && codex.steps[0].does is .Look && codex.steps[1].worth is .Helped && codex.steps[2].why == "Checked the work"
+}

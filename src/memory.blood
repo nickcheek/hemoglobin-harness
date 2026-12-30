@@ -1,0 +1,262 @@
+/// What Hemoglobin knows about each project, and about the user. It belongs to Hemoglobin rather than to any
+/// model: every model is given the same notes, and sends back what it learned in the same way.
+namespace hemoglobin
+
+pub const MEMORY_FENCE: str = "```hemoglobin-memory"
+const MAX_NOTE: u64 = 800
+/// How much memory a turn carries at most, in bytes.
+const MAX_CARRIED: u64 = 24_000
+
+pub const KINDS: [str; 7] = ["architecture", "bug", "decision", "convention", "never", "debt", "related"]
+pub const KIND_NAMES: [str; 7] = ["Architecture and data", "Bugs and fixes", "Decisions", "Conventions", "Never do", "Technical debt", "Related projects"]
+pub const KIND_NOTES: [str; 7] = [
+    "How it is built, and how its tables relate", "What went wrong before, and what fixed it", "What was chosen, and why",
+    "How code is written here", "Your own rules. No model may change or remove these", "Known shortcuts and weak spots", "Other repositories and how they connect",
+]
+
+/// One thing remembered.
+@derive(std.Json)
+pub struct Note {
+    pub id: str
+    pub kind: str
+    pub text: str
+    /// Always carried, and never changed by a model.
+    pub pinned: bool = false
+    /// The model that wrote it, or empty when the user did.
+    pub by: str = ""
+    pub when: u64 = 0
+}
+
+/// The notes of one project. An empty `root` holds what is known about the user, for every project.
+@derive(std.Json)
+pub struct Book {
+    pub root: str = ""
+    /// Goes up with every change, so a conversation is told only when something is new to it.
+    pub rev: u64 = 0
+    pub next: u64 = 1
+    /// Whether models may add to it.
+    pub learn: bool = true
+    pub notes: Vec<Note> = []
+}
+
+/// The project whose memory and rules a folder uses. A copy made for another model uses the original's.
+pub fn project_root(m: Machine, cwd: str) -> str needs { std.sys.Fs } { copied_from(m, cwd) ?? folder_root(m, cwd) }
+
+/// The repository around a folder, or the folder itself.
+pub fn folder_root(m: Machine, cwd: str) -> str needs { std.sys.Fs } {
+    let at = cwd.clone()
+    while at != "/" && at != m.home && !at.is_empty() {
+        if std.sys.Fs.exists(std.path.join(at, ".git")) ?? false { return at }
+        at = std.path.parent(at) ?? "/"
+    }
+    cwd.clone()
+}
+
+fn book_path(m: Machine, root: str) -> str {
+    let name = if root.is_empty() { "you" } else { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(root)))[..24].clone() }
+    std.path.join(m.data, "memory/$name.json")
+}
+
+pub fn load_book(m: Machine, root: str) -> Book needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(book_path(m, root)) ?? ""
+    if (try std.json.decode<Book>(text)) is .Ok(b) { return b }
+    let b = Book { root: root.clone() }
+    if root.is_empty() {
+        // Notes about the user from before there were books.
+        for l in (std.sys.Fs.read_text(std.path.join(m.data, "memory.md")) ?? "").lines() {
+            let t = l.trim()
+            if t.len() > 2 { b.put("you", if t.starts_with("- ") { t[2..].clone() } else { t.clone() }, "", 0) }
+        }
+    }
+    b
+}
+
+/// Saves a changed book. Returns false if it could not be written.
+pub fn save_book(m: Machine, mut b: Book) -> bool needs { std.sys.Fs } {
+    // A file that cannot be read is kept aside rather than replaced.
+    let path = book_path(m, b.root)
+    if b.rev == 0 && (std.sys.Fs.exists(path) ?? false) { let _ = try std.sys.Fs.rename(path, "$path.damaged") }
+    b.rev += 1
+    (try std.sys.Fs.make_dir_all(std.path.join(m.data, "memory"))) is .Ok(_) && (try std.sys.Fs.write_atomic(path, std.json.encode(b))) is .Ok(_)
+}
+
+/// Every project with notes.
+pub fn known_books(m: Machine) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(std.path.join(m.data, "memory")) ?? [] {
+        if !e.name.ends_with(".json") { continue }
+        let text = std.sys.Fs.read_text(std.path.join(m.data, "memory/${e.name}")) ?? ""
+        if (try std.json.decode<Book>(text)) is .Ok(b) && !b.root.is_empty() && !b.notes.is_empty() { out.push(b.root) }
+    }
+    out
+}
+
+pub fn kind_name(kind: str) -> str {
+    for i in 0..KINDS.len() { if KINDS[i] == kind { return KIND_NAMES[i].clone() } }
+    "About you"
+}
+
+/// A note on one line, within the size limit.
+pub fn tidy(text: str) -> str {
+    let one = std.text.replace(text.trim(), "\n", " ")
+    one[..one.floor_char_boundary(std.num.min(one.len(), MAX_NOTE))].trim().clone()
+}
+
+/// Adds a note unless it says nothing new. Returns whether it was added.
+pub fn Book.put(mut b: Book, kind: str, text: str, by: str, when: u64) -> bool {
+    let t = tidy(text)
+    let low = std.text.lower(t)
+    if t.is_empty() || b.notes.any({ n => std.text.lower(n.text) == low }) { return false }
+    b.notes.push(Note { id: "m${b.next}", kind: kind.clone(), text: t, by: by.clone(), when })
+    b.next += 1
+    true
+}
+
+/// Whether `text` looks like it holds a key or password, which must never be remembered.
+fn holds_secret(text: str) -> bool {
+    for mark in ["-----BEGIN", "sk-ant-", "sk-proj-", "ghp_", "github_pat_", "xoxb-", "AKIA"] { if text.contains(mark) { return true } }
+    let low = std.text.lower(text)
+    low.contains("password=") || low.contains("password:") || low.contains("api_key=") || low.contains("secret=")
+}
+
+/// Files what a model sent back. Returns one line for each change made, for the user to see.
+pub fn Book.learn_from(mut b: Book, block: str, by: str, when: u64) -> Vec<str> {
+    let v = jparse(block)
+    let out: Vec<str> = []
+    let add = jget(v, "add")
+    for i in 0..std.num.min(add.len(), 12) {
+        let .Some(x) = add.at_view(i) else { continue }
+        let (kind, text) = (jstr(x, "kind"), jstr(x, "note"))
+        // Rules under Never do are followed as the user's own, so only the user can make one.
+        if kind == "never" { kind = "convention" }
+        if !KINDS.any({ k => k == kind }) || holds_secret(text) { continue }
+        if b.put(kind, text, by, when) { out.push("Added to ${kind_name(kind)}: ${tidy(text)}") }
+    }
+    // What the user wrote, pinned or forbade is only theirs to change.
+    let change = jget(v, "update")
+    for i in 0..std.num.min(change.len(), 12) {
+        let .Some(x) = change.at_view(i) else { continue }
+        let (id, text) = (jstr(x, "id"), tidy(jstr(x, "note")))
+        if text.is_empty() || holds_secret(text) { continue }
+        for n in mut b.notes { if n.id == id && !n.is_yours() && n.text != text {
+            out.push("Updated in ${kind_name(n.kind)}: $text")
+            n.text = text.clone()
+            n.by = by.clone()
+            n.when = when
+        } }
+    }
+    let gone = jget(v, "remove")
+    for i in 0..std.num.min(gone.len(), 12) {
+        let .Some(x) = gone.at_view(i) else { continue }
+        let id = x.as_str() ?? ""
+        for n in b.notes { if n.id == id && !n.is_yours() { out.push("Removed from ${kind_name(n.kind)}: ${n.text}") } }
+        b.notes.retain({ n => n.id != id || n.is_yours() })
+    }
+    out
+}
+
+pub fn Note.is_yours(n: Note) -> bool { n.pinned || n.by.is_empty() || n.kind == "never" }
+
+/// The notes as a model reads them: rules and pinned notes first in line for the room, then the newest.
+pub fn Book.told(b: Book) -> str {
+    let take: Vec<str> = []
+    let used: u64 = 0
+    for pass in 0..2 {
+        let i = b.notes.len()
+        while i > 0 {
+            i -= 1
+            let n = b.notes[i].clone()
+            if (pass == 0) != (n.pinned || n.kind == "never") || used + n.text.len() > MAX_CARRIED { continue }
+            used += n.text.len() + 8
+            take.push(n.id)
+        }
+    }
+    let out = ""
+    if b.root.is_empty() {
+        for n in b.notes { if take.contains(n.id) { out.push("- ${n.text}\n") } }
+        return out
+    }
+    for k in 0..KINDS.len() {
+        let head = false
+        for n in b.notes {
+            if n.kind != KINDS[k] || !take.contains(n.id) { continue }
+            if !head { out.push(if n.kind == "never" { "\nNever do (the user's own rules, always follow them):\n" } else { "\n${KIND_NAMES[k]}:\n" }) }
+            head = true
+            out.push("- [${n.id}] ${n.text}\n")
+        }
+    }
+    if take.len() < b.notes.len() { out.push("\n(${b.notes.len() - take.len()} older notes left out to save room.)\n") }
+    out
+}
+
+const HOW_TO_LEARN: str = """
+    When this conversation teaches you something lasting about the project that its files do not make obvious, end your reply with one block like this. The app files it and hides it from the reply:
+    $MEMORY_FENCE
+    {"add":[{"kind":"decision","note":"What was chosen, and why."}],"update":[{"id":"ID of a note above","note":"Its corrected text"}],"remove":["ID of a note above"]}
+    ```
+    Kinds: architecture (including database relationships), bug (a problem and what fixed it), decision (with the reason), convention (also what the user has said never to do), debt, related (other repositories and how they connect).
+    Each note is one or two plain sentences that make sense on their own. Update or remove a note that is wrong or out of date rather than adding another. Never store passwords, keys or personal data. Most replies teach nothing lasting, and need no block.
+    """
+
+/// What to tell a conversation about memory, or nothing when it already knows. `seen` is what it was
+/// told last, and becomes what it knows now.
+pub fn recall(m: Machine, cwd: str, rules: Rules, muted: Vec<str>, mut seen: str) -> str needs { std.sys.Fs } {
+    let you = load_book(m, "")
+    let project = if cwd == m.loose() { Book { learn: false } } else { load_book(m, project_root(m, cwd)) }
+    let now = "${project.rev}-${you.rev}-${rules.rev}"
+    you.notes.retain({ n => !muted.contains("you:${n.id}") })
+    project.notes.retain({ n => !muted.contains("memory:${n.id}") })
+    if seen == now { return "" }
+    let first = seen.is_empty()
+    seen = now
+    let out = ""
+    if !you.notes.is_empty() { out.push(part("About you", "What the user wants remembered in every project:\n${you.told()}")) }
+    if !project.root.is_empty() && (!project.notes.is_empty() || !first) {
+        out.push(part("Project memory", "Shared by every model that works on ${project.root}. Check it against the files when it matters, as notes can go stale.\n${if project.notes.is_empty() { "(empty)\n" } else { project.told() }}"))
+    }
+    if !rules.is_empty() || (!first && rules.rev > 0) { out.push(part("Rules", if rules.is_empty() { "The user has no rules for this project now." } else { rules.told() })) }
+    if project.learn && !project.root.is_empty() && !muted.contains("learn") { out.push(part("How to add to project memory", HOW_TO_LEARN)) }
+    if !first && !out.is_empty() { out = "Memory has changed. This replaces what you were told before.\n$out" }
+    out
+}
+
+/// Takes the last block that opens with `fence` out of the reply just given.
+pub fn take_block(mut t: Thread, fence: str) -> Option<str> {
+    let i = t.rows.len()
+    while i > 0 {
+        i -= 1
+        if t.rows[i].kind == "user" { break }
+        if t.rows[i].kind != "assistant" { continue }
+        let text = t.rows[i].text.clone()
+        let .Ok(at) = try std.text.rfind(text, fence) else { continue }
+        let rest = text[at + fence.len()..].clone()
+        let end = std.text.find(rest, "\n```") ?? rest.len()
+        let after = rest[std.num.min(end + 4, rest.len())..].trim().clone()
+        let words = "${text[..at].trim().clone()}${if after.is_empty() { "" } else { "\n\n$after" }}".trim().clone()
+        if words.is_empty() { let _ = try t.rows.remove(i) } else { t.rows[i].text = words }
+        return .Some(rest[..end].trim().clone())
+    }
+    .None
+}
+
+/// Files what the model of thread `t` learned in the turn just finished, and shows it as a row.
+fn learn(m: Machine, mut s: App, t: u64, k: u64, keep_it: bool) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(block) = take_block(mut s.loaded[t], MEMORY_FENCE) else { return }
+    if !keep_it || s.loaded[t].cwd == s.loose || is_copy(m, s.loaded[t].cwd) { return }
+    let b = load_book(m, project_root(m, s.loaded[t].cwd))
+    if !b.learn { return }
+    let by = if s.loaded[t].model.is_empty() { s.loaded[t].account.clone() } else { s.loaded[t].model.clone() }
+    let changes = b.learn_from(block, by, now_ms())
+    if changes.is_empty() { return }
+    let old = "${b.rev}-"
+    let knew = s.loaded[t].tracks[k].memory.starts_with(old)
+    if !save_book(m, mut b) {
+        s.note = "Could not save project memory. Check free disk space."
+        return
+    }
+    // The model that wrote it need not be told again.
+    if knew { s.loaded[t].tracks[k].memory = "${b.rev}-${s.loaded[t].tracks[k].memory[old.len()..]}" }
+    let what = if changes.len() == 1 { "Remembered 1 thing about this project" } else { "Remembered ${changes.len()} things about this project" }
+    s.loaded[t].rows.push(Row { kind: "tool", name: "remember", title: what, text: std.text.join(changes, "\n"), status: "ok" })
+    if s.page.open && s.book.root == b.root { s.book = b }
+}

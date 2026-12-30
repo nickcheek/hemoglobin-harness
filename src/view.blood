@@ -1,0 +1,1034 @@
+/// The window: thread list, conversation, composer and accounts.
+namespace hemoglobin
+
+const DARK: ui.tokens.Theme = ui.tokens.Theme.Dark
+/// Rows drawn at once. Older rows stay saved.
+const SHOWN: u64 = 160
+/// Sidebar width, also the width of the translucent material behind it.
+pub const SIDE: f32 = 244.0
+/// Widest a line of conversation gets.
+const COLUMN: f32 = 740.0
+const BODY: f32 = 14.5
+const LEAD: f32 = 23.0
+
+struct Ink { bg: ui.Color, side: ui.Color, raised: ui.Color, well: ui.Color, line: ui.Color, wash: ui.Color, picked: ui.Color, text: ui.Color, soft: ui.Color, faint: ui.Color, accent: ui.Color, bad: ui.Color, good: ui.Color }
+
+fn ink() -> Ink {
+    Ink {
+        bg: ui.Color.from_rgb(0x1A1B1Eu32, 1.0)
+        side: ui.Color.from_rgb(0x141518u32, 0.62)
+        raised: ui.Color.from_rgb(0x25272Bu32, 1.0)
+        well: ui.Color.from_rgb(0x141517u32, 1.0)
+        line: ui.Color.from_rgb(0x32353Au32, 1.0)
+        wash: ui.Color.from_rgb(0x2B2D32u32, 1.0)
+        picked: ui.Color.from_rgb(0x34373Du32, 1.0)
+        text: ui.Color.from_rgb(0xE9EAECu32, 1.0)
+        soft: ui.Color.from_rgb(0xA4A8B0u32, 1.0)
+        faint: ui.Color.from_rgb(0x858A93u32, 1.0)
+        accent: ui.Color.from_rgb(0xF2A65Au32, 1.0)
+        bad: ui.Color.from_rgb(0xFF8A80u32, 1.0)
+        good: ui.Color.from_rgb(0x7CCB97u32, 1.0)
+    }
+}
+
+fn type_of(size: f32, face: u8, line: f32) -> ui.Font { ui.Font { line_height: line, ..ui.Font.sized(size, face) } }
+
+/// Type for running text, where every line keeps its full height so neighbours share a baseline.
+fn prose(size: f32, face: u8, line: f32) -> ui.Font { ui.Font { trim_line_height: false, ..type_of(size, face, line) } }
+
+fn write(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: ui.Color) {
+    let st = v.style(ui.Style { font: type_of(size, face, size * 1.5), color: .Some(color) })
+    v.text(key, text, st)
+}
+
+/// The one main action in a group.
+fn main_button(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
+    let k = ink()
+    let dark = ui.Color.from_rgb(0x1B1206u32, 1.0)
+    let st = v.style(ui.Style {
+        bg: .Some(k.accent), radius: 8.0, color: .Some(dark), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), pad: ui.Insets.xy(13.0, 6.0)
+        hover_bg: .Some(ui.Color.over_srgb(k.accent, k.text, 0.18)), pressed_bg: .Some(ui.Color.over_srgb(k.accent, dark, 0.15))
+    })
+    v.button_box(key, label, .Hug, .Hug, st, msg)
+}
+
+/// A secondary action. `plain` leaves out the fill.
+fn soft_button(mut v: ui.View<Msg>, key: str, label: str, plain: bool, move msg: Msg) {
+    let k = ink()
+    let st = v.style(ui.Style {
+        bg: if plain { .Some(ui.Color.clear()) } else { .Some(k.wash) }, hover_bg: .Some(k.picked), pressed_bg: .Some(k.line)
+        radius: 8.0, color: .Some(if plain { k.soft } else { k.text }), font: ui.Font.sized(13.0, ui.FACE_MEDIUM), pad: ui.Insets.xy(12.0, 6.0)
+    })
+    v.button_box(key, label, .Hug, .Hug, st, msg)
+}
+
+fn symbol(mut v: ui.View<Msg>, key: str, name: str, side: f32, pt: f32, color: ui.Color) {
+    v.system_symbol(key, name, side, pt, 1u8, .Color { color })
+}
+
+/// A square button showing only a symbol; `label` is read by VoiceOver.
+fn icon_button(mut v: ui.View<Msg>, key: str, label: str, name: str, side: f32, pt: f32, color: ui.Color, fill: Option<ui.Color>, radius: f32, move msg: Msg) {
+    let k = ink()
+    v.stack(key, ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side } }) { mut v =>
+        let id = v.scope_id().child("action")
+        let hover = if fill is .Some(c) { ui.Color.over_srgb(c, k.text, 0.18) } else { k.wash }
+        let st = v.style(ui.Style { bg: .Some(fill ?? ui.Color.clear()), hover_bg: .Some(hover), pressed_bg: .Some(hover), radius, focus_for: id })
+        v.button_box("action", "", .Fill, .Fill, st, move msg)
+        v.describe_label(label)
+        v.col("over", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            symbol(mut v, "icon", name, pt + 4.0, pt, color)
+        }
+    }
+}
+
+/// The first line of `text`, shortened with an ellipsis to fit `room` points.
+fn fit(mut v: ui.View<Msg>, text: str, font: ui.Font, room: f32) -> str {
+    let one = cut(text, 240)
+    let w = v.measure_text(one, font)
+    let n = one.len()
+    while w > room && n > 4 {
+        n = std.num.min(n - 2, (n.to_f32() * room / w).to_u64())
+        n = one.floor_char_boundary(n)
+        let short = "${one[..n].trim_end()}…"
+        w = v.measure_text(short, font)
+        if w <= room || n <= 4 { return short }
+    }
+    one
+}
+
+/// Width of the conversation column in the current window.
+fn column(mut v: ui.View<Msg>) -> f32 { std.num.min(COLUMN, v.width() - SIDE - 56.0) }
+
+pub fn draw(s: App, mut v: ui.View<Msg>) {
+    let k = ink()
+    let page = v.style(ui.Style { color: .Some(k.text) })
+    let paper = v.style(ui.Style { bg: .Some(k.bg) })
+    v.row("root", ui.Box { h: .Fill, style: page }) { mut v =>
+        sidebar(s, mut v)
+        v.stack("main", ui.Box { h: .Fill, style: paper }) { mut v =>
+            v.col("body", ui.Box { h: .Fill }) { mut v =>
+                if s.accounts_open { accounts(s, mut v) } else if s.page.open { project_page(s, mut v) } else if s.look.open { look_page(s, mut v) } else if s.probe.open { probe_page(s, mut v) } else if s.shelf.open { flow_page(s, mut v) } else if s.impact.open { impact_page(s, mut v) } else if s.thread() is .Some(t) {
+                    v.row("top", ui.Box { h: .Fixed { pt: 52.0 } }) { mut v => v.space() }
+                    feed(s, mut v, s.loaded[t])
+                    dock(s, mut v, s.loaded[t])
+                } else { welcome(s, mut v) }
+            }
+            // Drawn over the thread, so a tab is always what a click there reaches.
+            if !s.accounts_open && !s.page.open && !s.look.open && !s.probe.open && !s.shelf.open && !s.impact.open && s.thread() is .Some(t) { header(s, mut v, s.loaded[t]) }
+            if s.menu == .Tab { tab_menu(s, mut v) } else if s.menu != .None && s.thread() is .Some(t) { floating_menu(s, mut v, s.loaded[t]) }
+        }
+    }
+    v.key(ui.KeyIn.Char { ch: 'n' }, ui.Mods { cmd: true }, .NewThread)
+    v.key(ui.KeyIn.Char { ch: 'o' }, ui.Mods { cmd: true }, .PickFolder)
+    if !s.accounts_open && !s.page.open && !s.look.open && !s.probe.open && !s.shelf.open && !s.impact.open && s.thread().is_some() { v.key(ui.KeyIn.Char { ch: 'w' }, ui.Mods { cmd: true }, .CloseTab(s.current.clone())) }
+    v.key(ui.KeyIn.Char { ch: ',' }, ui.Mods { cmd: true }, .Accounts(!s.accounts_open))
+    v.key(ui.KeyIn.Char { ch: '.' }, ui.Mods { cmd: true }, .Stop)
+    v.key(ui.KeyIn.Escape, ui.Mods {}, if s.accounts_open { .Accounts(false) } else if s.page.open { .Page(.Open(false)) } else if s.look.open { .Look(.Open(false)) } else if s.probe.open { .Probe(.Open(false)) } else if s.shelf.open { .Flow(.Open(false)) } else if s.impact.open { .Impact(.Open(false)) } else { .Show(.None) })
+}
+
+fn sidebar(s: App, mut v: ui.View<Msg>) {
+    let k = ink()
+    let side = v.style(ui.Style { bg: .Some(k.side), pad: ui.Insets { left: 10.0, top: 52.0, right: 10.0, bottom: 10.0 } })
+    // Folders in the order of their latest thread.
+    let folders: Vec<str> = []
+    for i in 0..s.settings.threads.len() { if !folders.contains(s.place(i)) { folders.push(s.place(i)) } }
+    v.col("side", ui.Box { w: .Fixed { pt: SIDE }, h: .Fill, gap: 6.0, style: side }) { mut v =>
+        side_row(mut v, "new", "square.and.pencil", "New thread", false, .NewThread)
+        v.scroll("threads", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
+            for f in 0..folders.len() {
+                let head = v.style(ui.Style { pad: ui.Insets { left: 10.0, top: 14.0, right: 8.0, bottom: 4.0 } })
+                v.row("f$f", ui.Box { style: head }) { mut v =>
+                    let font = ui.Font.sized(11.5, ui.FACE_SEMIBOLD)
+                    let folder = s.folder_name(folders[f])
+                    write(mut v, "name", fit(mut v, folder, font, 190.0), 11.5, ui.FACE_SEMIBOLD, k.faint)
+                }
+                let seen: Vec<str> = []
+                for i in 0..s.settings.threads.len() {
+                    let home = home_of(s.settings.threads[i])
+                    if s.place(i) != folders[f] || seen.contains(home) { continue }
+                    seen.push(home)
+                    thread_row(s, mut v, i)
+                }
+            }
+        }
+        if !s.gone.is_empty() {
+            let bar = v.style(ui.Style { pad: ui.Insets { left: 10.0, top: 0.0, right: 0.0, bottom: 0.0 } })
+            v.row("gone", ui.Box { align: .Center, style: bar }) { mut v =>
+                hug(mut v, "text", if s.gone.len() == 1 { "Deleted" } else { "Deleted ${s.gone.len()} tabs" }, 12.5, k.soft)
+                v.space()
+                soft_button(mut v, "undo", "Undo", true, .Undelete)
+            }
+        }
+        side_row(mut v, "flows", "arrow.triangle.2.circlepath", if s.to_review() == 0 { "Workflows" } else { "Workflows · ${s.to_review()} to review" }, s.shelf.open, .Flow(.Open(!s.shelf.open)))
+        side_row(mut v, "impact", "point.3.connected.trianglepath.dotted", if s.impact.study.is_some() { "Impact · checking" } else { "Impact" }, s.impact.open, .Impact(.Open(!s.impact.open)))
+        side_row(mut v, "project", "brain", "Memory and rules", s.page.open, .Page(.Open(!s.page.open)))
+        side_row(mut v, "accounts", "person.crop.circle", "Accounts", s.accounts_open, .Accounts(!s.accounts_open))
+    }
+}
+
+/// Makes the open row a button that VoiceOver reads as `label`. Text drawn inside it is decorative.
+fn press(mut v: ui.View<Msg>, label: str, move msg: Msg) {
+    v.on_click(move msg)
+    v.describe_label(label)
+}
+
+fn side_row(mut v: ui.View<Msg>, key: str, icon: str, label: str, on: bool, move msg: Msg) {
+    let k = ink()
+    let st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 0.0), radius: 8.0, bg: if on { .Some(k.picked) } else { .None }, hover_bg: .Some(k.wash) })
+    v.row(key, ui.Box { h: .Fixed { pt: 32.0 }, gap: 9.0, align: .Center, style: st }) { mut v =>
+        press(mut v, label, move msg)
+        symbol(mut v, "icon", icon, 17.0, 13.5, k.soft)
+        let name = v.style(ui.Style { font: type_of(13.0, ui.FACE_MEDIUM, 18.0), color: .Some(k.text) })
+        v.text_box("name", label, .Fill, .Hug, name)
+        v.decorative()
+    }
+}
+
+/// Whether a tab is working, and whether it is waiting for an answer.
+fn doing(s: App, id: str) -> (bool, bool) {
+    for p in s.pending { for r in s.runs { if r.id == p.run && (r.thread == id || r.boss == id) { return (true, true) } } }
+    (s.busy(id), false)
+}
+
+fn state_mark(mut v: ui.View<Msg>, busy: bool, asks: bool) {
+    let k = ink()
+    if asks { symbol(mut v, "asks", "hand.raised.fill", 14.0, 11.0, k.accent) } else if busy { ui.kit.spinner(mut v, "busy", 12.0, k.accent) }
+}
+
+fn thread_row(s: App, mut v: ui.View<Msg>, i: u64) {
+    let k = ink()
+    let l = s.settings.threads[i].clone()
+    let home = home_of(l)
+    let on = home == s.home() && !s.accounts_open && !s.page.open && !s.look.open && !s.probe.open && !s.shelf.open && !s.impact.open
+    let (busy, asks) = (false, false)
+    for t in s.tabs(home) {
+        let (b, a) = doing(s, s.settings.threads[t].id)
+        busy = busy || b
+        asks = asks || a
+    }
+    let st = v.style(ui.Style { pad: ui.Insets { left: 10.0, top: 0.0, right: 4.0, bottom: 0.0 }, radius: 8.0, bg: if on { .Some(k.picked) } else { .None }, hover_bg: .Some(if on { k.picked } else { k.wash }) })
+    v.row(l.id, ui.Box { h: .Fixed { pt: 30.0 }, gap: 8.0, align: .Center, style: st }) { mut v =>
+        press(mut v, l.title, .Open(i))
+        let font = type_of(13.0, ui.FACE_REGULAR, 18.0)
+        let name = v.style(ui.Style { font, color: .Some(if on { k.text } else { k.soft }) })
+        v.text_box("name", fit(mut v, l.title, font, 176.0), .Fill, .Hug, name)
+        v.decorative()
+        state_mark(mut v, busy, asks)
+        // A working thread is stopped before it can be deleted.
+        if !busy && !asks { icon_button(mut v, "delete", "Delete ${l.title}", "trash", 22.0, 10.5, k.faint, .None, 6.0, .DropThread(home.clone())) }
+    }
+}
+
+fn welcome(s: App, mut v: ui.View<Msg>) {
+    let k = ink()
+    v.col("welcome", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 10.0 }) { mut v =>
+        symbol(mut v, "drop", "drop.fill", 44.0, 34.0, ui.Color.from_rgb(0xE5484Du32, 1.0))
+        middle(mut v, "title", "What should Hemoglobin work on?", 24.0, ui.FACE_SEMIBOLD, k.text)
+        middle(mut v, "how", "Choose a folder, or just start talking.", 14.0, ui.FACE_REGULAR, k.soft)
+        v.spacer("gap", .Fixed { pt: 1.0 }, .Fixed { pt: 6.0 })
+        main_button(mut v, "pick", "Choose folder", .PickFolder)
+        soft_button(mut v, "loose", "Work without a folder", true, .NoFolder)
+    }
+}
+
+/// One centered line of text.
+fn middle(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: ui.Color) {
+    let st = v.style(ui.Style { font: type_of(size, face, size * 1.4), color: .Some(color) })
+    v.text_box(key, text, .Hug, .Hug, st)
+}
+
+fn money(millionths: u64) -> str {
+    let cents = millionths / 10_000
+    let c = cents % 100
+    if millionths > 0 && cents == 0 { "under $$0.01" } else { "$$${cents / 100}.${if c < 10 { "0" } else { "" }}$c" }
+}
+
+fn header(s: App, mut v: ui.View<Msg>, t: Thread) {
+    let k = ink()
+    let bar = v.style(ui.Style { pad: ui.Insets { left: 12.0, top: 0.0, right: 14.0, bottom: 0.0 } })
+    v.row("header", ui.Box { h: .Fixed { pt: 52.0 }, gap: 10.0, align: .Center, style: bar }) { mut v =>
+        // In a small window the tabs need the room more than the cost and the folder's name.
+        let small = v.width() < 960.0
+        let plain = ui.Font.sized(12.5, ui.FACE_REGULAR)
+        let folder = if small { "" } else { fit(mut v, s.folder_name(t.cwd), plain, 130.0) }
+        let size: u64 = 0
+        for x in t.tracks { if x.account == t.account { size = x.used } }
+        let cost = if small { "" } else if t.cost == 0 { if size == 0 { "" } else { "${short_count(size)} tokens" } } else { "${short_count(size)} tokens · ${money(t.cost)}" }
+        let taken = v.measure_text(folder, plain) + v.measure_text(cost, plain) + v.measure_text(s.note, plain) + 243.0
+        let room = v.width() - SIDE - taken
+        tab_bar(s, mut v, room)
+        if !s.note.is_empty() { hug(mut v, "note", s.note, 12.0, k.accent) }
+        let st = v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0), radius: 7.0, hover_bg: .Some(k.wash) })
+        v.row("context", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: 6.0, align: .Center, style: st }) { mut v =>
+            press(mut v, "Show what the model is sent", .Look(.Open(true)))
+            symbol(mut v, "icon", "chart.bar", 16.0, 11.5, k.soft)
+            if !cost.is_empty() {
+                hug(mut v, "cost", cost, 12.5, k.soft)
+                v.decorative()
+            }
+        }
+        let troubles = if t.turns.is_empty() { 0 } else { t.turns[t.turns.len() - 1].troubles }
+        icon_button(mut v, "check", if troubles == 0 { "Check this session" } else { "Check this session. ${plural(troubles, "problem")} found" }, if troubles == 0 { "stethoscope" } else { "exclamationmark.triangle.fill" }, 28.0, 12.0, if troubles == 0 { k.soft } else { k.accent }, .None, 7.0, .Probe(.Open(true)))
+        v.row("folder", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: 6.0, align: .Center, style: st }) { mut v =>
+            press(mut v, "Choose folder", .PickFolder)
+            symbol(mut v, "icon", "folder", 16.0, 12.0, k.soft)
+            if !folder.is_empty() {
+                hug(mut v, "name", folder, 12.5, k.soft)
+                v.decorative()
+            }
+        }
+        let working = false
+        for i in s.tabs(s.home()) { if s.busy(s.settings.threads[i].id) { working = true } }
+        if !working { icon_button(mut v, "drop", "Delete thread", "trash", 28.0, 12.5, k.soft, .None, 7.0, .DropThread(s.home())) }
+    }
+}
+
+/// What a tab is called: its model, with the account when two accounts share a model, and a number when
+/// both are the same.
+fn tab_name(s: App, i: u64) -> str {
+    let l = s.settings.threads[i].clone()
+    // Threads saved by earlier versions do not list their model until opened.
+    if l.model.is_empty() && s.find(l.id) is .Some(t) {
+        l.model = s.loaded[t].model.clone()
+        l.account = s.loaded[t].account.clone()
+    }
+    if l.model.is_empty() { return s.settings.accounts[s.account_at(l.account)].name.clone() }
+    if l.helper { return l.model }
+    let (mixed, nth, passed) = (false, 1u64, false)
+    for j in s.tabs(home_of(l)) {
+        let x = s.settings.threads[j].clone()
+        if x.id == l.id { passed = true }
+        if x.helper || x.model != l.model || x.id == l.id { continue }
+        if x.account != l.account { mixed = true } else if !passed { nth += 1 }
+    }
+    let name = if mixed { "${l.model} · ${s.settings.accounts[s.account_at(l.account)].name}" } else { l.model.clone() }
+    if nth > 1 { "$name ($nth)" } else { name }
+}
+
+/// One tab for each model working on this thread.
+fn tab_bar(s: App, mut v: ui.View<Msg>, room: f32) {
+    let k = ink()
+    let tabs = s.tabs(s.home())
+    let most = std.num.max(52.0, room / tabs.len().to_f32() - 2.0)
+    v.row("tabs", ui.Box { gap: 2.0, align: .Center }) { mut v =>
+        for i in tabs {
+            let id = s.settings.threads[i].id.clone()
+            let on = id == s.current
+            let (busy, asks) = doing(s, id)
+            let font = type_of(12.5, if on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, 18.0)
+            // A working tab is stopped before it can be closed.
+            let closes = !busy && (on || most > 110.0)
+            let helper = s.settings.threads[i].helper && !busy
+            let extra: f32 = 22.0 + (if helper { 20.0 } else { 0.0 }) + (if busy { 20.0 } else { 0.0 }) + (if closes { 18.0 } else { 0.0 })
+            let full = tab_name(s, i)
+            let name = fit(mut v, full, font, most - extra)
+            let wide = v.measure_text(name, font) + extra + 1.0
+            let st = v.style(ui.Style { pad: ui.Insets { left: 11.0, top: 0.0, right: if closes { 4.0 } else { 11.0 }, bottom: 0.0 }, radius: 8.0, bg: if on { .Some(k.wash) } else { .None }, hover_bg: .Some(k.wash) })
+            v.row(id, ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: 30.0 }, gap: 6.0, align: .Center, style: st }) { mut v =>
+                press(mut v, if s.settings.threads[i].helper { "$full helper tab" } else { "$full tab" }, .Open(i))
+                if helper { symbol(mut v, "helper", "arrow.turn.down.right", 14.0, 10.0, k.faint) }
+                state_mark(mut v, busy, asks)
+                let ink_of = v.style(ui.Style { font, color: .Some(if on { k.text } else { k.soft }) })
+                v.text_box("name", name, .Fill, .Hug, ink_of)
+                v.decorative()
+                if closes { icon_button(mut v, "close", "Close $full tab", "xmark", 20.0, 8.5, k.faint, .None, 6.0, .CloseTab(id.clone())) }
+            }
+        }
+        icon_button(mut v, "add", "New model tab", "plus", 30.0, 12.0, k.soft, if s.menu == .Tab { .Some(k.wash) } else { .None }, 8.0, .Show(.Tab))
+    }
+}
+
+/// Every model that is ready to use, under the button that opens a new tab.
+fn tab_menu(s: App, mut v: ui.View<Msg>) {
+    let k = ink()
+    let layer = v.style(ui.Style { overlay: true, pad: ui.Insets { left: 12.0, top: 48.0, right: 16.0, bottom: 40.0 } })
+    let pop = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x2B2D32u32, 1.0)), radius: 12.0, border_w: 1.0, border: .Some(k.line), pad: ui.Insets.all(5.0), shadow_blur: 28.0, shadow_dy: 10.0, shadow_alpha: 0.5 })
+    v.col("menu", ui.Box { h: .Fill, style: layer }) { mut v =>
+        press(mut v, "Close menu", .Show(.None))
+        v.scroll("list", ui.Box { w: .Fixed { pt: 272.0 }, max_h: 460.0, style: pop }) { mut v =>
+            for a in 0..s.settings.accounts.len() {
+                let x = s.settings.accounts[a].clone()
+                if !s.ready(a) || x.models.is_empty() { continue }
+                let head = v.style(ui.Style { pad: ui.Insets { left: 9.0, top: 7.0, right: 9.0, bottom: 3.0 } })
+                v.row("h$a", ui.Box { style: head }) { mut v => write(mut v, "name", x.name, 11.5, ui.FACE_SEMIBOLD, k.faint) }
+                for n in 0..x.models.len() {
+                    menu_row(mut v, "m$a-$n", x.models[n], "", "", k.soft, false, .OpenTab { account: a, model: x.models[n].clone() })
+                }
+            }
+            menu_row(mut v, "more", "Set up another account", "", "plus.circle", k.soft, false, .Accounts(true))
+        }
+    }
+}
+
+fn menu_row(mut v: ui.View<Msg>, key: str, name: str, note: str, icon: str, color: ui.Color, on: bool, move msg: Msg) {
+    let k = ink()
+    let st = v.style(ui.Style { pad: ui.Insets.xy(9.0, 6.0), radius: 8.0, hover_bg: .Some(ui.Color.from_rgb(0x3B3E45u32, 1.0)) })
+    v.row(key, ui.Box { gap: 9.0, align: .Center, style: st }) { mut v =>
+        press(mut v, if note.is_empty() { name } else { "$name. $note" }, move msg)
+        if !icon.is_empty() { symbol(mut v, "icon", icon, 18.0, 13.0, color) }
+        v.col("words", ui.Box {}) { mut v =>
+            v.decorative()
+            write(mut v, "name", name, 13.0, ui.FACE_REGULAR, k.text)
+            if !note.is_empty() { write(mut v, "note", note, 11.5, ui.FACE_REGULAR, k.soft) }
+        }
+        if on { symbol(mut v, "on", "checkmark", 14.0, 11.0, k.accent) }
+    }
+}
+
+/// A single line that takes only the room it needs.
+fn hug(mut v: ui.View<Msg>, key: str, text: str, size: f32, color: ui.Color) {
+    let st = v.style(ui.Style { font: type_of(size, ui.FACE_REGULAR, size * 1.5), color: .Some(color) })
+    v.text_box(key, text, .Hug, .Hug, st)
+}
+
+/// Space above a row: turns stand apart, steps of one turn sit together.
+fn above(rows: Vec<Row>, i: u64) -> f32 {
+    if i == 0 { return 0.0 }
+    let step = rows[i].kind == "tool" || rows[i].kind == "thinking"
+    let after = rows[i - 1].kind == "tool" || rows[i - 1].kind == "thinking"
+    if rows[i].kind == "user" { 26.0 } else if step && after { 0.0 } else { 12.0 }
+}
+
+fn feed(s: App, mut v: ui.View<Msg>, t: Thread) {
+    let k = ink()
+    let wide = column(mut v)
+    let n = t.rows.len()
+    let from = if n > SHOWN { n - SHOWN } else { 0 }
+    let busy = s.busy(t.id)
+    if n == 0 {
+        v.col("feed", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+            middle(mut v, "title", fit(mut v, if t.cwd == s.loose { "What should we do?" } else { "What should we do in ${s.folder_name(t.cwd)}?" }, ui.Font.sized(24.0, ui.FACE_SEMIBOLD), wide), 24.0, ui.FACE_SEMIBOLD, k.text)
+            v.row("where", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                soft_button(mut v, "other", if t.cwd == s.loose { "Choose a folder" } else { "Choose a different folder" }, true, .PickFolder)
+                if t.cwd != s.loose { soft_button(mut v, "loose", "Work without a folder", true, .NoFolder) }
+            }
+        }
+        return
+    }
+    let side = std.num.max(0.0, (v.width() - SIDE - wide) / 2.0)
+    let inside = v.style(ui.Style { pad: ui.Insets { left: side, top: 12.0, right: 0.0, bottom: 28.0 }, scroll_fade_top: 18u8 })
+    v.scroll("feed", ui.Box { h: .Fill, style: inside }) { mut v =>
+        if from > 0 { v.row("older", ui.Box { w: .Fixed { pt: wide } }) { mut v => write(mut v, "text", "$from earlier items are saved but not shown.", 12.0, ui.FACE_REGULAR, k.faint) } }
+        for i in from..n {
+            let open = s.unfolded.contains(fold_key(t, i))
+            // A finished row never changes, so it is drawn once and reused.
+            let rev = (t.rows[i].text.len() * 64 + t.rows[i].status.len() * 4 + (if open { 1 } else { 0 }) + (t.rows[i].title.len() << 40)) ^ (wide.to_u64() << 52)
+            let gap = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: above(t.rows, i), right: 0.0, bottom: 0.0 } })
+            v.col_rev("${t.id}-$i", rev, ui.Box { w: .Fixed { pt: wide }, style: gap }) { mut v => entry(mut v, t.rows[i], i, open, fold_key(t, i), wide) }
+        }
+        if busy && s.asking().is_none() {
+            let st = v.style(ui.Style { pad: ui.Insets { left: 1.0, top: 12.0, right: 0.0, bottom: 0.0 } })
+            v.row("working", ui.Box { w: .Fixed { pt: wide }, gap: 9.0, align: .Center, style: st }) { mut v =>
+                ui.kit.spinner(mut v, "spin", 13.0, k.accent)
+                hug(mut v, "word", "Working", 13.0, k.soft)
+            }
+        }
+        if !busy && t.rows[n - 1].kind == "error" { recover(s, mut v, wide) }
+    }
+}
+
+fn fold_key(t: Thread, i: u64) -> str { "${t.id}-$i" }
+
+fn recover(s: App, mut v: ui.View<Msg>, wide: f32) {
+    let st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 10.0, right: 0.0, bottom: 0.0 } })
+    v.row("recover", ui.Box { w: .Fixed { pt: wide }, gap: 8.0, style: st }) { mut v =>
+        if s.ran_out && s.fallback() is .Some(i) {
+            main_button(mut v, "switch", "Switch to ${s.settings.accounts[i].name}", .Switch(i))
+        }
+        soft_button(mut v, "again", "Try again", false, .Again)
+    }
+}
+
+fn entry(mut v: ui.View<Msg>, r: Row, i: u64, open: bool, key: str, wide: f32) {
+    let k = ink()
+    match r.kind {
+        "user" => {
+            // The bubble is as wide as its longest line, up to most of the column.
+            let most = wide * 0.82
+            let font = ui.Font.sized(BODY, ui.FACE_REGULAR)
+            let need: f32 = 0.0
+            for l in r.text.lines() { need = std.num.max(need, v.measure_text(l, font)) }
+            let st = v.style(ui.Style { bg: .Some(k.raised), radius: 16.0, pad: ui.Insets { left: 15.0, top: 7.0, right: 15.0, bottom: 10.0 } })
+            v.row("line", ui.Box { justify: .End }) { mut v =>
+                v.col("user", ui.Box { w: .Fixed { pt: std.num.min(most, need + 32.0) }, style: st }) { mut v =>
+                    let lines = r.text.lines()
+                    for n in 0..lines.len() { body(mut v, "l$n", if lines[n].is_empty() { " " } else { lines[n] }, k.text) }
+                }
+            }
+        }
+        "assistant" => {
+            v.col("reply", ui.Box { gap: 6.0 }) { mut v =>
+                v.col("text", ui.Box {}) { mut v => markdown(mut v, r.text, wide) }
+                v.row("copy", ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, align: .Center }) { mut v =>
+                    press(mut v, "Copy reply", .Copy(i))
+                    symbol(mut v, "icon", "doc.on.doc", 14.0, 11.5, k.faint)
+                }
+            }
+        }
+        "thinking" => foldable(mut v, r, open, key, "Thinking", "sparkle", wide)
+        "tool" => foldable(mut v, r, open, key, if r.title.is_empty() { r.name } else { r.title }, tool_symbol(r.name), wide)
+        "error" => {
+            let st = v.style(ui.Style { bg: .Some(k.bad.with_alpha(0.09)), radius: 12.0, pad: ui.Insets.xy(14.0, 11.0) })
+            v.row("error", ui.Box { gap: 10.0, style: st }) { mut v =>
+                symbol(mut v, "icon", "exclamationmark.triangle.fill", 20.0, 13.0, k.bad)
+                v.col("words", ui.Box {}) { mut v =>
+                    write(mut v, "title", "This turn stopped", 13.5, ui.FACE_SEMIBOLD, k.bad)
+                    write(mut v, "text", r.text, 13.5, ui.FACE_REGULAR, k.text)
+                }
+            }
+        }
+        _ => write(mut v, "notice", r.text, 12.5, ui.FACE_REGULAR, k.faint)
+    }
+}
+
+fn body(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color) {
+    let st = v.style(ui.Style { font: prose(BODY, ui.FACE_REGULAR, LEAD), color: .Some(color) })
+    v.text(key, text, st)
+}
+
+fn tool_symbol(name: str) -> str {
+    let n = std.text.lower(name)
+    if n.contains("shell") || n.contains("bash") || n.contains("command") { "terminal" } else if n.contains("edit") || n.contains("write") || n.contains("patch") || n.contains("file_change") { "pencil" } else if n.contains("read") { "doc.text" } else if n.contains("search") || n.contains("grep") || n.contains("glob") { "magnifyingglass" } else if n.contains("list") { "folder" } else if n.contains("web") || n.contains("fetch") { "globe" } else if n.contains("script") { "macwindow" } else if n.contains("screen") { "display" } else if n.contains("remember") { "bookmark" } else if n == "delegate" { "arrow.turn.down.right" } else { "wrench" }
+}
+
+fn foldable(mut v: ui.View<Msg>, r: Row, open: bool, key: str, title: str, icon: str, wide: f32) {
+    let k = ink()
+    let head = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: 8.0, bottom: 0.0 }, radius: 7.0, hover_bg: .Some(k.wash) })
+    v.col("fold", ui.Box {}) { mut v =>
+        v.row("head", ui.Box { h: .Fixed { pt: 28.0 }, gap: 8.0, align: .Center, style: head }) { mut v =>
+            press(mut v, title, .Fold(key.clone()))
+            symbol(mut v, "icon", icon, 18.0, 12.0, k.faint)
+            let command = icon == "terminal"
+            let size: f32 = if command { 12.5 } else { 13.5 }
+            let font = type_of(size, if command { ui.FACE_MONO } else { ui.FACE_REGULAR }, 20.0)
+            let line = v.style(ui.Style { font, color: .Some(k.soft) })
+            v.text_box("title", fit(mut v, title, font, wide - 130.0), .Hug, .Hug, line)
+            v.decorative()
+            match r.status {
+                "running" => ui.kit.spinner(mut v, "state", 12.0, k.accent)
+                "queued" => hug(mut v, "state", "Waiting", 12.0, k.faint)
+                "failed" => hug(mut v, "state", "Failed", 12.0, k.bad)
+                "declined" => hug(mut v, "state", "Declined", 12.0, k.faint)
+                _ => {}
+            }
+            symbol(mut v, "chev", if open { "chevron.down" } else { "chevron.right" }, 10.0, 8.0, k.faint)
+        }
+        if open && !r.text.is_empty() {
+            let under = v.style(ui.Style { pad: ui.Insets { left: 26.0, top: 4.0, right: 0.0, bottom: 10.0 } })
+            v.col("under", ui.Box { style: under }) { mut v =>
+                if r.kind == "thinking" { write(mut v, "body", r.text, 13.5, ui.FACE_REGULAR, k.soft) } else if r.name == "delegate" || r.name == "remember" { markdown(mut v, r.text, wide - 26.0) } else { code(mut v, "body", "", r.text) }
+            }
+        }
+    }
+}
+
+/// A block of fixed-width text, with added and removed lines tinted. `lang` adds a heading and a copy button.
+fn code(mut v: ui.View<Msg>, key: str, lang: str, text: str) {
+    let k = ink()
+    let shell = v.style(ui.Style { bg: .Some(k.well), radius: 10.0, border_w: 1.0, border: .Some(k.line), clip_children: true })
+    let st = v.style(ui.Style { pad: ui.Insets { left: 14.0, top: if lang.is_empty() { 10.0 } else { 0.0 }, right: 14.0, bottom: 11.0 } })
+    v.col(key, ui.Box { style: shell }) { mut v =>
+        if !lang.is_empty() {
+            let top = v.style(ui.Style { pad: ui.Insets { left: 14.0, top: 5.0, right: 6.0, bottom: 1.0 } })
+            v.row("top", ui.Box { align: .Center, style: top }) { mut v =>
+                hug(mut v, "lang", lang, 11.5, k.faint)
+                v.space()
+                icon_button(mut v, "copy", "Copy code", "doc.on.doc", 24.0, 10.5, k.faint, .None, 6.0, .CopyText(text.clone()))
+            }
+        }
+        v.col("lines", ui.Box { style: st }) { mut v =>
+            let lines = text.lines()
+            let most = std.num.min(lines.len(), 400)
+            let diff = text.starts_with("@@") || text.starts_with("+ ") || text.starts_with("- ") || text.contains("\n@@")
+            // Runs of same-colored lines are drawn together to keep long output cheap.
+            let i: u64 = 0
+            while i < most {
+                let color = tint(k, lines[i], diff)
+                let run = lines[i].clone()
+                let j = i + 1
+                while j < most && j - i < 40 && tint(k, lines[j], diff) == color {
+                    run.push("\n${lines[j]}")
+                    j += 1
+                }
+                write(mut v, "c$i", run, 12.5, ui.FACE_MONO, color)
+                i = j
+            }
+            if lines.len() > most { write(mut v, "more", "${lines.len() - most} more lines", 12.0, ui.FACE_REGULAR, k.faint) }
+        }
+    }
+}
+
+fn tint(k: Ink, line: str, diff: bool) -> ui.Color {
+    if diff && line.starts_with("+") { k.good } else if diff && line.starts_with("-") { k.bad } else { k.text }
+}
+
+fn markdown(mut v: ui.View<Msg>, text: str, wide: f32) {
+    let k = ink()
+    let all = pieces(text)
+    for i in 0..all.len() {
+        // Items of one list sit close together; headings get more air than paragraphs.
+        let listed = i > 0 && all[i] is .Bullet { .. } && all[i - 1] is .Bullet { .. }
+        let top: f32 = if i == 0 { 0.0 } else if listed { 4.0 } else if all[i] is .Head(_) { 20.0 } else { 11.0 }
+        let gap = v.style(ui.Style { pad: ui.Insets { left: 0.0, top, right: 0.0, bottom: 0.0 } })
+        v.col("p$i", ui.Box { style: gap }) { mut v => match all[i] {
+            .Head(t) => rich(mut v, "x", t, 16.5, ui.FACE_SEMIBOLD, k.text, wide)
+            .Para(t) => rich(mut v, "x", t, BODY, ui.FACE_REGULAR, k.text, wide)
+            .Quote(t) => {
+                v.row("x", ui.Box { gap: 12.0 }) { mut v =>
+                    let bar = v.style(ui.Style { bg: .Some(k.picked), radius: 1.0 })
+                    v.rect("bar", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fixed { pt: LEAD }, style: bar })
+                    rich(mut v, "text", t, BODY, ui.FACE_REGULAR, k.soft, wide - 14.0)
+                }
+            }
+            .Rule => rule(mut v, "x")
+            .Table(rows) => table(mut v, "x", rows, wide)
+            .Code { text, lang } => if lang == "hemoglobin-plan" { hug(mut v, "x", "Choosing models…", 13.0, k.soft) } else if lang == "hemoglobin-memory" { hug(mut v, "x", "Updating project memory…", 13.0, k.soft) } else { code(mut v, "x", if lang.is_empty() { "text" } else { lang }, text) }
+            .Bullet { mark, text, depth } => {
+                let left = 2.0 + 20.0 * std.num.min(depth, 4).to_f32()
+                let st = v.style(ui.Style { pad: ui.Insets { left, top: 0.0, right: 0.0, bottom: 0.0 } })
+                v.row("x", ui.Box { style: st }) { mut v =>
+                    let m = v.style(ui.Style { font: prose(BODY, ui.FACE_REGULAR, LEAD), color: .Some(k.soft) })
+                    v.text_box("mark", mark.trim(), .Fixed { pt: 22.0 }, .Hug, m)
+                    rich(mut v, "text", text, BODY, ui.FACE_REGULAR, k.text, wide - left - 22.0)
+                }
+            }
+        } }
+    }
+}
+
+fn rule(mut v: ui.View<Msg>, key: str) {
+    let k = ink()
+    let st = v.style(ui.Style { bg: .Some(k.line) })
+    v.rect(key, ui.Box { h: .Fixed { pt: 1.0 }, style: st })
+}
+
+fn table(mut v: ui.View<Msg>, key: str, rows: Vec<Vec<str>>, wide: f32) {
+    let k = ink()
+    // Columns take the width of their content, then share what the column allows.
+    let widths: Vec<f32> = []
+    for r in rows { for c in 0..r.len() {
+        let text = ""
+        for x in spans(r[c]) { text.push(x.text) }
+        let w = v.measure_text(text, ui.Font.sized(13.5, ui.FACE_SEMIBOLD)) + 30.0
+        if c < widths.len() { widths[c] = std.num.max(widths[c], w) } else { widths.push(w) }
+    } }
+    let total: f32 = 0.0
+    for w in widths { total += w }
+    let scale: f32 = if total > wide { wide / total } else { 1.0 }
+    v.col(key, ui.Box {}) { mut v =>
+        for i in 0..rows.len() {
+            v.row("r$i", ui.Box {}) { mut v =>
+                for c in 0..rows[i].len() {
+                    let w = widths[c] * scale
+                    let st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 6.0, right: 16.0, bottom: 6.0 } })
+                    v.col("c$c", ui.Box { w: .Fixed { pt: w }, style: st }) { mut v =>
+                        rich(mut v, "text", if rows[i][c].is_empty() { " " } else { rows[i][c] }, 13.5, if i == 0 { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, k.text, w - 16.0)
+                    }
+                }
+            }
+            if i + 1 < rows.len() { rule(mut v, "u$i") }
+        }
+    }
+}
+
+/// Part of a drawn line: words that share one look. `gap` is the space before it.
+struct Bit { text: str, span: u64, gap: f32 }
+
+/// A paragraph mixing plain, bold, code and link text, broken into lines that fit `wide`.
+fn rich(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: ui.Color, wide: f32) {
+    let k = ink()
+    let lead = std.num.max(size * 1.58, 20.0)
+    let all = spans(text)
+    let mixed = false
+    for x in all { if !(x.look is .Plain) { mixed = true } }
+    if !mixed {
+        let st = v.style(ui.Style { font: prose(size, face, lead), color: .Some(color) })
+        v.text(key, text, st)
+        return
+    }
+    let space = v.measure_text("a a", ui.Font.sized(size, face)) - v.measure_text("aa", ui.Font.sized(size, face))
+    let lines: Vec<Vec<Bit>> = []
+    let line: Vec<Bit> = []
+    let used: f32 = 0.0
+    // A word may cross looks, as in "**this**,", and then stays on one line.
+    let word: Vec<Bit> = []
+    let word_w: f32 = 0.0
+    let spaced = false
+    for n in 0..=all.len() {
+        let parts: Vec<str> = []
+        if n < all.len() { for p in all[n].text.split(" ") { parts.push(p.clone()) } } else { parts = ["", ""] }
+        for p in 0..parts.len() {
+            if p > 0 {
+                if !word.is_empty() {
+                    let lead_in = if spaced && !line.is_empty() { space } else { 0.0 }
+                    if !line.is_empty() && used + lead_in + word_w > wide {
+                        lines.push(line.clone())
+                        line = []
+                        used = 0.0
+                        lead_in = 0.0
+                    }
+                    used += lead_in + word_w
+                    for b in 0..word.len() {
+                        let g: f32 = if b == 0 { lead_in } else { 0.0 }
+                        let last = line.len()
+                        if last > 0 && line[last - 1].span == word[b].span { line[last - 1].text.push(if g > 0.0 { " ${word[b].text}" } else { word[b].text }) } else { line.push(Bit { text: word[b].text.clone(), span: word[b].span, gap: g }) }
+                    }
+                    word = []
+                    word_w = 0.0
+                }
+                spaced = true
+            }
+            if n < all.len() && !parts[p].is_empty() {
+                let is_code = all[n].look is .Code
+                let font = face_of(all[n].look, size, face)
+                let rest = parts[p].clone()
+                // Something longer than a whole line, such as a path, is split where it must be.
+                while v.measure_text(rest, font) > wide - 12.0 && rest.len() > 8 {
+                    let m = rest.floor_char_boundary((rest.len().to_f32() * (wide - 16.0) / v.measure_text(rest, font)).to_u64())
+                    if m < 4 { break }
+                    if !line.is_empty() { lines.push(line.clone()) }
+                    lines.push([Bit { text: rest[..m].clone(), span: n, gap: 0.0 }])
+                    line = []
+                    used = 0.0
+                    rest = rest[m..].clone()
+                }
+                word_w += v.measure_text(rest, font) + (if is_code { 10.0 } else { 0.0 })
+                word.push(Bit { text: rest, span: n, gap: 0.0 })
+            }
+        }
+    }
+    if !line.is_empty() { lines.push(line) }
+    v.col(key, ui.Box {}) { mut v =>
+        v.describe_label(plain_text(all))
+        for l in 0..lines.len() {
+            v.row("l$l", ui.Box { h: .Fixed { pt: lead }, align: .Center }) { mut v =>
+                for b in 0..lines[l].len() {
+                    let bit = lines[l][b].clone()
+                    if bit.gap > 0.0 { v.spacer("g$b", .Fixed { pt: bit.gap }, .Fixed { pt: 1.0 }) }
+                    let look = all[bit.span].look.clone()
+                    let is_code = look is .Code
+                    let st = v.style(ui.Style {
+                        font: ui.Font { line_height: if is_code { 18.0 } else { lead }, trim_line_height: is_code, ..face_of(look, size, face) }
+                        color: .Some(if look is .Link(_) { k.accent } else { color })
+                        bg: if look is .Link(_) { .Some(ui.Color.clear()) } else { .None }
+                        radius: 4.0, pad: ui.Insets.zero()
+                    })
+                    if is_code {
+                        let chip = v.style(ui.Style { bg: .Some(k.wash), radius: 5.0, pad: ui.Insets.xy(5.0, 0.0) })
+                        // Lowered to sit on the baseline of the words around it.
+                        let drop = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 3.5, right: 0.0, bottom: 0.0 } })
+                        v.row("k$b", ui.Box { w: .Hug, style: drop }) { mut v => v.row("c", ui.Box { w: .Hug, style: chip }) { mut v => v.text_box("t", bit.text, .Hug, .Hug, st) } }
+                        continue
+                    }
+                    if look is .Link(url) { v.button_box("b$b", bit.text, .Hug, .Hug, st, .OpenLink(url.clone())) } else { v.text_box("b$b", bit.text, .Hug, .Hug, st) }
+                }
+            }
+        }
+    }
+}
+
+fn plain_text(all: Vec<Span>) -> str {
+    let out = ""
+    for x in all { out.push(x.text) }
+    out
+}
+
+fn face_of(look: Look, size: f32, face: u8) -> ui.Font {
+    match look { .Code => ui.Font.sized(size - 1.5, ui.FACE_MONO), .Strong => ui.Font.sized(size, ui.FACE_SEMIBOLD), _ => ui.Font.sized(size, face) }
+}
+
+/// What Always allow would cover, in words.
+fn covers(rule: str) -> str {
+    if rule.starts_with("shell:") || rule.starts_with("free:") { "this exact command in this folder" } else if rule.starts_with("applescript:") { "this exact script in this folder" } else if rule.starts_with("write:") { "any change to this file" } else if rule.starts_with("read:") { "reading this file" } else if rule.starts_with("screen:") { "your screen, in this folder" } else { "this exact request in this folder" }
+}
+
+/// Which helper is asking, when it is not the tab on screen.
+fn asker(s: App, p: Pending) -> str {
+    for r in s.runs { if r.id == p.run && r.thread != s.current && s.find(r.thread) is .Some(t) { return "${s.loaded[t].model}: " } }
+    ""
+}
+
+fn approval(s: App, mut v: ui.View<Msg>, p: Pending) {
+    let k = ink()
+    let st = v.style(ui.Style { bg: .Some(k.raised), radius: 16.0, border_w: 1.0, border: .Some(k.accent.with_alpha(0.55)), pad: ui.Insets.all(14.0) })
+    v.col("ask", ui.Box { gap: 11.0, style: st }) { mut v =>
+        v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            symbol(mut v, "icon", "hand.raised.fill", 18.0, 13.0, k.accent)
+            write(mut v, "title", "${asker(s, p)}${p.title}", 14.0, ui.FACE_SEMIBOLD, k.text)
+        }
+        if !p.detail.is_empty() { v.scroll("detail", ui.Box { max_h: 180.0 }) { mut v => code(mut v, "text", "", p.detail) } }
+        v.row("answers", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            main_button(mut v, "yes", "Allow once", .Say(.Allow))
+            if !p.rule.is_empty() { soft_button(mut v, "always", "Always allow", false, .Say(.AllowAlways)) }
+            soft_button(mut v, "no", "Don’t allow", true, .Say(.Deny))
+            v.space()
+            if !p.rule.is_empty() { hug(mut v, "covers", "Always covers ${covers(p.rule)}", 11.5, k.faint) }
+        }
+    }
+}
+
+/// The composer's choices, in the order they are shown.
+fn choices(s: App, t: Thread) -> Vec<(Menu, str, Vec<str>)> {
+    let a = s.settings.accounts[s.account_at(t.account)].clone()
+    let names: Vec<str> = []
+    for x in s.settings.accounts { names.push(x.name.clone()) }
+    let out: Vec<(Menu, str, Vec<str>)> = []
+    out.push((.Account, a.name.clone(), names))
+    out.push((.Model, if t.model.is_empty() { "Choose model" } else { t.model.clone() }, a.models.clone()))
+    if !(backend_of(a) is .Chat) { out.push((.Effort, EFFORT_NAMES[index_of(EFFORTS, t.effort)].clone(), names_of(EFFORT_NAMES))) }
+    let modes = names_of(MODE_NAMES)
+    if t.cwd == s.loose { modes[2] = "Ask when needed" }
+    out.push((.Mode, modes[index_of(MODES, t.mode)].clone(), modes))
+    out
+}
+
+fn picked(which: Menu, i: u64) -> Msg {
+    match which { .None | .Tab => .Show(.None), .Account => .PickAccount(i), .Model => .PickModel(i), .Effort => .PickEffort(i), .Mode => .PickMode(i) }
+}
+
+const MODE_SYMBOLS: [str; 4] = ["eye", "hand.raised", "folder", "exclamationmark.shield"]
+const MODE_NOTES: [str; 4] = ["Looks, but changes nothing", "Asks before every change or command", "Free inside the folder, asks beyond it", "Can change anything, never asks"]
+
+fn chip_text(mut v: ui.View<Msg>, now: str) -> str { fit(mut v, now, ui.Font.sized(12.5, ui.FACE_REGULAR), if v.width() < 820.0 { 58.0 } else if v.width() < 900.0 { 92.0 } else { 150.0 }) }
+
+fn chip_width(mut v: ui.View<Msg>, which: Menu, now: str) -> f32 {
+    v.measure_text(chip_text(mut v, now), ui.Font.sized(12.5, ui.FACE_REGULAR)) + 35.0 + (if which == .Mode { 21.0 } else { 0.0 })
+}
+
+/// The open menu, floating above the button that opened it.
+fn floating_menu(s: App, mut v: ui.View<Msg>, t: Thread) {
+    let k = ink()
+    let room = v.width() - SIDE
+    let left: f32 = (room - column(mut v)) / 2.0 + 8.0
+    for (which, now, names) in choices(s, t) {
+        if which != s.menu {
+            left += chip_width(mut v, which, now) + 2.0
+            continue
+        }
+        let wide: f32 = if which == .Mode { 300.0 } else { 248.0 }
+        left = std.num.min(left, room - wide - 16.0)
+        let layer = v.style(ui.Style { overlay: true, pad: ui.Insets { left, top: 40.0, right: 16.0, bottom: if t.mode == "full" { 82.0 } else { 60.0 } } })
+        let pop = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x2B2D32u32, 1.0)), radius: 12.0, border_w: 1.0, border: .Some(k.line), pad: ui.Insets.all(5.0), shadow_blur: 28.0, shadow_dy: 10.0, shadow_alpha: 0.5 })
+        v.col("menu", ui.Box { h: .Fill, justify: .End, style: layer }) { mut v =>
+            press(mut v, "Close menu", .Show(.None))
+            v.scroll("list", ui.Box { w: .Fixed { pt: wide }, max_h: 420.0, style: pop }) { mut v =>
+                for i in 0..names.len() {
+                    let mode = which == .Mode
+                    let note = if mode && i == 2 && t.cwd == s.loose { "Free in its own work area, asks beyond it" } else if mode { MODE_NOTES[i].clone() } else if which == .Account && !s.ready(i) { "Not set up yet" } else { "" }
+                    menu_row(mut v, "i$i", names[i], note, if mode { MODE_SYMBOLS[i] } else { "" }, if mode && i == 3 { k.accent } else { k.soft }, names[i] == now, picked(which, i))
+                }
+            }
+        }
+        return
+    }
+}
+
+fn names_of(all: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in all { out.push(x.clone()) }
+    out
+}
+
+/// The first line of `text`, shortened to about `n` characters.
+fn cut(text: str, n: u64) -> str {
+    let lines = text.lines()
+    let first = if lines.is_empty() { "" } else { lines[0].clone() }
+    if first.len() <= n { first.clone() } else { "${first[..first.floor_char_boundary(n)]}…" }
+}
+
+fn index_of(all: [str], x: str) -> u64 {
+    for i in 0..all.len() { if all[i] == x { return i } }
+    0
+}
+
+/// Whether Read only refused something in the last request, and is still on.
+fn held_back(t: Thread) -> bool {
+    if t.mode != "read-only" { return false }
+    let held = false
+    for r in t.rows { if r.kind == "user" { held = false } else if r.kind == "tool" && r.text.starts_with(READ_ONLY) { held = true } }
+    held
+}
+
+fn dock(s: App, mut v: ui.View<Msg>, t: Thread) {
+    let k = ink()
+    let wide = column(mut v)
+    let around = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 16.0 } })
+    let running = s.busy(t.id)
+    v.row("dock", ui.Box { justify: .Center, style: around }) { mut v => v.col("in", ui.Box { w: .Fixed { pt: wide }, gap: 8.0 }) { mut v =>
+        if !s.follow { v.row("jump", ui.Box { justify: .Center }) { mut v => soft_button(mut v, "latest", "Jump to latest", false, .Latest) } }
+        if s.asking() is .Some(i) { approval(s, mut v, s.pending[i]) }
+        if held_back(t) && !running {
+            v.row("held", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                hug(mut v, "why", "Read only stopped some commands here.", 12.5, k.accent)
+                soft_button(mut v, "open", "Switch to Work in folder", false, .PickMode(2))
+            }
+        }
+        impact_chip(s, mut v)
+        flow_offer(s, mut v, t)
+        flow_chips(s, mut v, t)
+        let box = v.style(ui.Style { bg: .Some(k.raised), radius: 18.0, border_w: 1.0, border: .Some(k.line), pad: ui.Insets { left: 8.0, top: 10.0, right: 8.0, bottom: 8.0 }, shadow_blur: 18.0, shadow_dy: 4.0, shadow_alpha: 0.22 })
+        v.col("composer", ui.Box { gap: 8.0, style: box }) { mut v =>
+            let writing = v.style(ui.Style { pad: ui.Insets.xy(9.0, 0.0) })
+            v.col("writing", ui.Box { style: writing }) { mut v =>
+                if !s.above.is_empty() {
+                    let lines = s.above.lines()
+                    let from = if lines.len() > 8 { lines.len() - 8 } else { 0 }
+                    if from > 0 { write(mut v, "hidden", "$from lines above", 12.0, ui.FACE_REGULAR, k.faint) }
+                    for i in from..lines.len() { body(mut v, "a$i", if lines[i].is_empty() { " " } else { lines[i] }, k.text) }
+                }
+                v.row("line", ui.Box { align: .Center }) { mut v =>
+                    let plain = v.style(ui.Style { bg: .Some(k.raised), color: .Some(if s.field.value.is_empty() { k.faint } else { k.text }), caret_ink: .Some(k.accent) })
+                    v.text_field("message", if running { "Add to what it’s doing" } else if t.lead { "Describe the job, and it picks the models" } else { "Ask for something" }, s.field, ui.FieldSpec { h: .Fixed { pt: 30.0 }, style: plain, font: .Some(ui.Font.sized(BODY, ui.FACE_REGULAR)) }, { move c => Msg.Edit(c) })
+                    v.on_key(.Enter, ui.Mods {}, .Submit)
+                    v.on_key(.Enter, ui.Mods { shift: true }, .LineBreak)
+                    v.on_key(ui.KeyIn.Char { ch: 'v' }, ui.Mods { cmd: true }, .PasteText)
+                    if s.field.value.is_empty() && !s.above.is_empty() { v.on_key(.Backspace, ui.Mods {}, .LineBack) }
+                }
+            }
+            v.row("tools", ui.Box { gap: 2.0, align: .Center }) { mut v =>
+                for (which, now, _) in choices(s, t) { chip(mut v, which, now, s.menu == which, t) }
+                lead_chip(mut v, t.lead)
+                v.space()
+                if running { icon_button(mut v, "stop", "Stop", "stop.fill", 32.0, 11.0, k.text, .Some(ui.Color.over_srgb(k.raised, k.text, 0.14)), 16.0, .Stop) }
+                let empty = s.field.value.is_empty() && s.above.is_empty()
+                if !running || !empty {
+                    let dark = ui.Color.from_rgb(0x1B1206u32, 1.0)
+                    icon_button(mut v, "send", if running { "Add" } else { "Send" }, "arrow.up", 32.0, 14.0, if empty { k.faint } else { dark }, .Some(if empty { ui.Color.over_srgb(k.raised, k.text, 0.1) } else { k.accent }), 16.0, .Submit)
+                }
+            }
+        }
+        if t.mode == "full" { v.row("warn", ui.Box { justify: .Center }) { mut v => hug(mut v, "text", "Full access: this thread can change anything on your Mac without asking.", 11.5, k.accent) } }
+    } }
+}
+
+fn chip(mut v: ui.View<Msg>, which: Menu, now: str, open: bool, t: Thread) {
+    let k = ink()
+    let color = if which == .Mode && t.mode == "full" { k.accent } else { k.soft }
+    let st = v.style(ui.Style { pad: ui.Insets.xy(9.0, 0.0), radius: 8.0, bg: if open { .Some(k.wash) } else { .None }, hover_bg: .Some(k.wash) })
+    let name = match which { .Account => "account", .Model => "model", .Effort => "effort", _ => "mode" }
+    v.row(name, ui.Box { w: .Fixed { pt: chip_width(mut v, which, now) }, h: .Fixed { pt: 30.0 }, gap: 5.0, align: .Center, style: st }) { mut v =>
+        press(mut v, "$name: $now", .Show(which))
+        if which == .Mode { symbol(mut v, "icon", MODE_SYMBOLS[index_of(MODES, t.mode)], 16.0, 12.0, color) }
+        hug(mut v, "name", chip_text(mut v, now), 12.5, color)
+        v.decorative()
+        symbol(mut v, "chev", "chevron.down", 9.0, 7.5, k.faint)
+    }
+}
+
+/// The switch that lets this tab hand work to other models.
+fn lead_chip(mut v: ui.View<Msg>, on: bool) {
+    let k = ink()
+    let words = v.width() >= 960.0
+    let color = if on { k.accent } else { k.soft }
+    let st = v.style(ui.Style { pad: ui.Insets.xy(9.0, 0.0), radius: 8.0, bg: if on { .Some(ui.Color.over_srgb(k.raised, k.accent, 0.14)) } else { .None }, hover_bg: .Some(k.wash) })
+    v.row("lead", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, gap: 5.0, align: .Center, style: st }) { mut v =>
+        press(mut v, if on { "Orchestrate: on" } else { "Orchestrate: off" }, .Lead)
+        symbol(mut v, "icon", "arrow.triangle.branch", 16.0, 12.0, color)
+        if words {
+            hug(mut v, "name", "Orchestrate", 12.5, color)
+            v.decorative()
+        }
+    }
+}
+
+fn accounts(s: App, mut v: ui.View<Msg>) {
+    let k = ink()
+    let wide = std.num.min(660.0, v.width() - SIDE - 56.0)
+    let page = v.style(ui.Style { pad: ui.Insets { left: (v.width() - SIDE - wide) / 2.0, top: 52.0, right: 0.0, bottom: 40.0 } })
+    v.scroll("accounts", ui.Box { h: .Fill, style: page }) { mut v => v.col("in", ui.Box { w: .Fixed { pt: wide }, gap: 10.0 }) { mut v =>
+        v.row("top", ui.Box { align: .Center }) { mut v =>
+            write(mut v, "title", "Accounts", 24.0, ui.FACE_SEMIBOLD, k.text)
+            v.space()
+            soft_button(mut v, "done", "Done", false, .Accounts(false))
+        }
+        group(s, mut v, "plans", "Subscriptions", "Uses your normal plan limits, through the official claude and codex programs.", 0)
+        group(s, mut v, "keys", "API keys", "Copy a key, then paste it here. It goes straight to your Keychain and is never shown.", 1)
+        group(s, mut v, "local", "On this Mac", "", 2)
+        if !s.settings.always.is_empty() {
+            heading(mut v, "always-head", "Always allowed", "Each one holds only in the folder where you allowed it.")
+            let card = v.style(ui.Style { bg: .Some(k.raised), radius: 12.0, border_w: 1.0, border: .Some(k.line), pad: ui.Insets.xy(16.0, 2.0) })
+            v.col("always", ui.Box { style: card }) { mut v =>
+                for i in 0..s.settings.always.len() {
+                    let g = s.settings.always[i].clone()
+                    if i > 0 { rule(mut v, "rule$i") }
+                    let row = v.style(ui.Style { pad: ui.Insets.xy(0.0, 10.0) })
+                    v.row("g$i", ui.Box { gap: 10.0, align: .Center, style: row }) { mut v =>
+                        v.col("words", ui.Box { gap: 1.0 }) { mut v =>
+                            let command = g.rule.starts_with("shell:") || g.rule.starts_with("free:") || g.rule.starts_with("applescript:")
+                            let what = if command { g.detail } else { g.title }
+                            let face = if command { ui.FACE_MONO } else { ui.FACE_REGULAR }
+                            write(mut v, "what", fit(mut v, what, ui.Font.sized(12.5, face), wide - 130.0), 12.5, face, k.text)
+                            write(mut v, "where", fit(mut v, if g.cwd == s.loose { "No folder" } else { g.cwd.clone() }, ui.Font.sized(12.0, ui.FACE_REGULAR), wide - 130.0), 12.0, ui.FACE_REGULAR, k.soft)
+                        }
+                        soft_button(mut v, "forget", "Remove", true, .Forget(i))
+                    }
+                }
+            }
+        }
+        heading(mut v, "more", "Add another service", "Any service that works like OpenAI’s chat API.")
+        v.row("add", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            ui.kit.field(mut v, "name", "Name", s.new_name, DARK, { move c => Msg.EditName(c) })
+            ui.kit.field(mut v, "url", "https://…/v1", s.new_url, DARK, { move c => Msg.EditUrl(c) })
+            soft_button(mut v, "go", "Add", false, .AddAccount)
+        }
+        if !s.note.is_empty() { write(mut v, "note", s.note, 12.5, ui.FACE_REGULAR, k.accent) }
+    } }
+}
+
+fn heading(mut v: ui.View<Msg>, key: str, title: str, note: str) {
+    let k = ink()
+    let st = v.style(ui.Style { pad: ui.Insets { left: 2.0, top: 16.0, right: 0.0, bottom: 0.0 } })
+    v.col(key, ui.Box { gap: 1.0, style: st }) { mut v =>
+        write(mut v, "title", title, 14.0, ui.FACE_SEMIBOLD, k.text)
+        if !note.is_empty() { write(mut v, "note", note, 12.5, ui.FACE_REGULAR, k.soft) }
+    }
+}
+
+/// Accounts of one kind: 0 plans, 1 API keys, 2 servers on this Mac.
+fn group(s: App, mut v: ui.View<Msg>, key: str, title: str, note: str, kind: u64) {
+    let k = ink()
+    let mine: Vec<u64> = []
+    for i in 0..s.settings.accounts.len() {
+        let a = s.settings.accounts[i].clone()
+        let is: u64 = if backend_of(a).is_plan() { 0 } else if is_local(a.base_url) { 2 } else { 1 }
+        if is == kind { mine.push(i) }
+    }
+    if mine.is_empty() { return }
+    heading(mut v, "${key}-head", title, note)
+    let card = v.style(ui.Style { bg: .Some(k.raised), radius: 12.0, border_w: 1.0, border: .Some(k.line), pad: ui.Insets.xy(16.0, 2.0) })
+    v.col(key, ui.Box { style: card }) { mut v =>
+        for n in 0..mine.len() {
+            if n > 0 { rule(mut v, "rule$n") }
+            account(s, mut v, mine[n])
+        }
+    }
+}
+
+fn account(s: App, mut v: ui.View<Msg>, i: u64) {
+    let k = ink()
+    let a = s.settings.accounts[i].clone()
+    let l = s.live[i].clone()
+    let plan = backend_of(a).is_plan()
+    let ready = s.ready(i)
+    let row = v.style(ui.Style { pad: ui.Insets.xy(0.0, 11.0) })
+    v.row(a.id, ui.Box { gap: 10.0, align: .Center, style: row }) { mut v =>
+        v.col("names", ui.Box { gap: 1.0 }) { mut v =>
+            write(mut v, "name", a.name, 13.5, ui.FACE_MEDIUM, k.text)
+            if !plan { write(mut v, "where", a.base_url, 12.0, ui.FACE_REGULAR, k.soft) }
+            if !plan && !a.has_key && (a.id == "experiential" || a.id == "obliteration") {
+                write(mut v, "check", "Check that this address matches the site your key came from.", 12.0, ui.FACE_REGULAR, k.accent)
+            }
+        }
+        if l.checking { ui.kit.spinner(mut v, "busy", 13.0, k.accent) }
+        let state = if !l.detail.is_empty() { l.detail.clone() } else if ready { "Ready" } else if plan { "Not signed in" } else { "" }
+        if !state.is_empty() {
+            if ready { symbol(mut v, "ok", "checkmark.circle.fill", 15.0, 12.0, k.good) }
+            hug(mut v, "state", state, 12.5, k.soft)
+        }
+        if ready && !a.models.is_empty() { soft_button(mut v, "lend", if a.helper { "Orchestrator: allowed" } else { "Orchestrator: off" }, true, .Lend(i)) }
+        if plan && !l.signed_in && !l.checking { main_button(mut v, "signin", "Sign in", .SignIn(i)) }
+        if !plan && a.has_key { soft_button(mut v, "drop", "Remove key", true, .DropKey(i)) }
+        if !plan && !a.has_key && !is_local(a.base_url) { soft_button(mut v, "save", "Paste key from clipboard", false, .SaveKey(i)) }
+    }
+}

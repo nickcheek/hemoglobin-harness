@@ -1,0 +1,162 @@
+/// The link between the window and the background workers. Workers push events and nudge a pipe
+/// the window sleeps on, so an idle app uses no CPU and new text appears at once.
+namespace hemoglobin
+
+@derive(Copy, Eq)
+pub enum Answer { Allow, AllowAlways, Deny }
+
+/// Requests from the window that a running turn checks between steps.
+pub struct Control {
+    pub stops: Vec<u64> = []
+    pub answers: Map<str, Answer> = Map.new()
+    /// Actions the user always allows, as `folder` and `rule` joined by `always_key`.
+    pub always: Vec<str> = []
+    /// The folder each run works in.
+    pub homes: Map<u64, str> = Map.new()
+    /// Messages typed while a turn was running, delivered at its next step.
+    pub steer: Vec<Steer> = []
+    /// Turns whose project files are still being saved.
+    pub saving: Vec<u64> = []
+}
+
+pub struct Steer { pub run: u64, pub text: str }
+
+/// Turns that can run at once. The next lane handles sign-in and model lists.
+pub const TURN_LANES: u64 = 6
+pub const LANES: u64 = 8
+/// Saves and copies project files, one job at a time so they stay in order.
+pub const CHORES: u64 = 7
+
+pub struct Hub {
+    pub sys: Machine
+    /// One queue per worker, so a thread can return to the worker holding its warm process.
+    pub lanes: Vec<std.sync.Channel<Work>>
+    pub events: std.sync.Channel<Event>
+    pub control: Mutex<Control>
+    priv nudged: Atomic<bool>
+    priv bell_in: std.os.Fd
+    priv bell_out: std.os.Fd
+}
+
+/// What a worker can be asked to do.
+pub enum Work {
+    Turn(Job)
+    /// Checks a key by asking which models it can use.
+    ListModels { account: Account, key: str }
+    CheckSignIn(Account)
+    SignIn(Account)
+    /// Saves the project's files as a turn begins, and works out what changed when it ends.
+    Save { run: u64, thread: str, turn: str, cwd: str }
+    Compare { base: str, thread: str, turn: str, cwd: str }
+    CopyProject { thread: str, cwd: str, tree: str }
+    /// Copies the projects of an impact study and finds the names they share.
+    Gather { id: str, question: str, roots: Vec<str> }
+    ClearGathered { id: str }
+}
+
+pub fn Hub.open() -> Hub needs { std.sys.Unix, std.sys.Env } fails { std.sys.IoError } {
+    let (bell_out, bell_in) = std.sys.Unix.pair_nonblocking()?
+    let lanes: Vec<std.sync.Channel<Work>> = []
+    for _ in 0..LANES { lanes.push(std.sync.Channel.unbounded<Work>()) }
+    Hub {
+        sys: Machine.read()
+        lanes: move lanes
+        events: std.sync.Channel.unbounded<Event>()
+        control: Mutex.new(Control {})
+        nudged: Atomic.new(false)
+        bell_in: move bell_in
+        bell_out: move bell_out
+    }
+}
+
+/// The descriptor that becomes readable when events are waiting.
+pub fn Hub.wake_fd(h: Hub) -> i32 { std.os.Fd.borrow(h.bell_out).raw_fd() }
+
+/// Queues `event` and wakes the window unless a wake is already waiting.
+pub fn Hub.emit(h: Hub, move event: Event) needs { std.sys.Net } {
+    let _ = h.events.send(move event)
+    if !h.nudged.swap(true, .AcqRel) {
+        let _ = try std.sys.Net.send(h.bell_in, b"!")
+    }
+}
+
+/// Moves every waiting event into `out`. Clears the nudge first, so nothing is missed.
+pub fn Hub.take(h: Hub, mut out: Vec<Event>) needs { std.sys.Net } {
+    if h.nudged.load(.Acquire) {
+        let sink = std.bytes.Bytes.new()
+        let _ = try std.sys.Net.recv(h.bell_out, mut sink)
+        h.nudged.store(false, .Release)
+    }
+    let _ = h.events.drain(mut out)
+}
+
+/// Hands `work` to worker `lane`.
+pub fn Hub.give(h: Hub, lane: u64, move work: Work) { let _ = h.lanes[lane].send(move work) }
+
+/// Lets every worker finish and leave its loop.
+pub fn Hub.shut(h: Hub) { for c in h.lanes { c.close() } }
+
+pub fn Hub.stopped(h: Hub, run: u64) -> bool { h.control.with { mut c => c.stops.contains(run) } }
+
+pub fn Hub.stop(h: Hub, run: u64) { h.control.with { mut c => c.stops.push(run) } }
+
+/// Answers one question of one turn. Two providers can give their questions the same id.
+pub fn Hub.answer(h: Hub, run: u64, id: str, a: Answer) { h.control.with { mut c => c.answers.insert("$run/$id", a) } }
+
+pub fn Hub.steer(h: Hub, run: u64, text: str) {
+    h.control.with { mut c => c.steer.push(Steer { run, text: text.clone() }) }
+}
+
+/// Removes and returns the messages typed for `run` since the last call.
+pub fn Hub.take_steer(h: Hub, run: u64) -> Vec<str> {
+    h.control.with { mut c =>
+        let mine: Vec<str> = []
+        let rest: Vec<Steer> = []
+        for s in std.mem.take(mut c.steer) {
+            if s.run == run { mine.push(s.text.clone()) } else { rest.push(Steer { run: s.run, text: s.text.clone() }) }
+        }
+        c.steer = move rest
+        mine
+    }
+}
+
+/// Holds back a step that may change files until the project's state before the turn is saved.
+pub fn Hub.wait_saved(h: Hub, run: u64) needs { std.sys.Clock } {
+    for _ in 0..1000 {
+        if h.stopped(run) || !h.control.with({ mut c => c.saving.contains(run) }) { return }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    // The step goes on, and the saved state is marked as too late to use.
+    h.control.with { mut c => c.saving.retain({ r => r != run }) }
+}
+
+/// An always-allowed action holds only in the folder where it was allowed.
+pub fn always_key(cwd: str, rule: str) -> str { "$cwd\n$rule" }
+
+/// Shows an approval card and waits for the click. `rule` is what Always allow remembers.
+/// Returns `.Deny` if the turn is stopped first.
+pub fn Hub.ask(h: Hub, run: u64, id: str, rule: str, title: str, detail: str) -> Answer
+    needs { std.sys.Clock, std.sys.Net }
+{
+    let key = always_key(h.control.with({ mut c => c.homes.get(run) ?? "" }), rule)
+    if !rule.is_empty() && h.control.with({ mut c => c.always.contains(key) }) { return .Allow }
+    h.emit(.Approval { run, id: id.clone(), rule: rule.clone(), title: title.clone(), detail: detail.clone() })
+    loop {
+        if h.stopped(run) { return .Deny }
+        let got = h.control.with { mut c => c.answers.remove("$run/$id") }
+        if got is .Some(a) {
+            if a is .AllowAlways && !rule.is_empty() { h.control.with { mut c => c.always.push(key.clone()) } }
+            return a
+        }
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+}
+
+pub fn Hub.close(move h: Hub) needs { std.sys.Net } {
+    let Hub { lanes, events, control, bell_in, bell_out, .. } = move h
+    for c in move lanes { c.release() }
+    events.release()
+    let _ = control.into_inner()
+    std.sys.Net.close_quiet(move bell_in)
+    std.sys.Net.close_quiet(move bell_out)
+}

@@ -1,0 +1,56 @@
+/// Hemoglobin was called Tack before it was published. The first time it opens on a Mac that has
+/// Tack's data, it takes a copy. Tack's own folder is left as it was.
+namespace hemoglobin
+
+pub const OLD_NAME: str = "Tack"
+
+pub fn old_data(m: Machine) -> str { std.path.join(m.home, "Library/Application Support/$OLD_NAME") }
+
+/// Copies everything in `old` to where this app keeps its data, unless there is something there
+/// already. The copy only takes its place once it is whole.
+pub fn carry_over(m: Machine, old: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if (std.sys.Fs.exists(m.data) ?? true) || !(std.sys.Fs.exists(std.path.join(old, "settings.json")) ?? false) { return false }
+    let part = "${m.data} Incoming"
+    let (from, to) = (real_path(m, "/", "$old Files"), m.loose())
+    let _ = try std.sys.Fs.make_dir_all(to)
+    let _ = try std.sys.Fs.make_dir_all(part)
+    if !ran_well(["/bin/chmod", "700", part.clone()]) || !ran_well(["/bin/cp", "-Rp", "$old/.", part.clone()]) { return false }
+    if (std.sys.Fs.exists(from) ?? false) && !ran_well(["/bin/cp", "-Rp", "$from/.", to.clone()]) { return false }
+
+    // Threads without a folder name the old work area, and so do the settings.
+    let settings = std.path.join(part, "settings.json")
+    let _ = try std.sys.Fs.write_atomic(settings, moved(std.sys.Fs.read_text(settings) ?? return false, old, m.data))
+    for e in std.sys.Fs.list(std.path.join(part, "threads")) ?? [] {
+        let at = std.path.join(part, "threads/${e.name}")
+        let text = std.sys.Fs.read_text(at) ?? continue
+        let t: Thread = std.json.decode<Thread>(moved(text, old, m.data)) ?? continue
+        // Plan programs keep their history by folder, so they are told the conversation again.
+        if inside(to, t.cwd) { for k in mut t.tracks { if !k.session.is_empty() { k = Track { account: k.account.clone() } } } }
+        let _ = try std.sys.Fs.write_atomic(at, std.json.encode(t))
+    }
+    let (was, now) = (short_hash(from), short_hash(to))
+    let shots = std.path.join(part, "snapshots")
+    let _ = try std.sys.Fs.rename(std.path.join(shots, "$was/index-$was"), std.path.join(shots, "$was/index-$now"))
+    let _ = try std.sys.Fs.rename(std.path.join(shots, was), std.path.join(shots, now))
+    (try std.sys.Fs.rename(part, m.data)) is .Ok(_)
+}
+
+fn ran_well(argv: Vec<str>) -> bool needs { std.sys.Process } {
+    let out = std.sys.Process.run_status(std.sys.argv_command(argv)) catch { std.sys.IoError { .. } => return false }
+    out.status is .Code { code: 0 }
+}
+
+/// Saved text with the old work area's name replaced. Only the last part of the path is matched,
+/// since JSON may write a slash in two ways.
+fn moved(text: str, old: str, data: str) -> str {
+    text.replace("/${std.path.file_name(old) ?? OLD_NAME} Files", "/${std.path.file_name(data) ?? "Hemoglobin"} Files")
+}
+
+/// An account's key. One saved by Tack is saved again under the new name when it is first used;
+/// macOS asks the user before it hands that one over.
+pub fn read_key(id: str) -> Option<str> needs { ui.desktop.CredentialHost } {
+    if (try ui.desktop.CredentialHost.get("Hemoglobin", id)) is .Ok(k) { return .Some(std.text.from_utf8_lossy(k)) }
+    let old = ui.desktop.CredentialHost.get(OLD_NAME, id) catch { _ => return .None }
+    let _ = try ui.desktop.CredentialHost.set("Hemoglobin", id, old)
+    .Some(std.text.from_utf8_lossy(old))
+}

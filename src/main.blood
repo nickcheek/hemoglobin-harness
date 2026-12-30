@@ -1,0 +1,78 @@
+/// Hemoglobin: a personal AI agent for this Mac.
+namespace hemoglobin
+
+@derive(Copy, Eq)
+enum Win { Main }
+
+fn windows(_s: App, mut sh: ui.app.Shell<Win, Msg>, wake: i32) {
+    sh.window_with(.Main, "Hemoglobin", ui.app.WindowSpec { kind: .Standard { initial_size: ui.Size { w: 1080.0, h: 760.0 }, min: .Some(ui.Size { w: 760.0, h: 480.0 }), toolbar: .Unified { sidebar_w: SIDE } } })
+    // Workers wake the window when they have something to show, so an idle window does nothing.
+    sh.fd(wake, .Wake)
+    sh.on_quit(.Quit)
+}
+
+/// Keeps the newest text in view until the user scrolls up, and again once they return to the end.
+fn pin(mut r: ui.app.Runner<Win, Msg>, mut s: App) {
+    let .Some(at) = r.find_slot(.Main) else { return }
+    let moved = false
+    let followed = s.follow
+    let leased = r.take_slot(at)
+    if move leased is .Some(w) {
+        defer r.restore_slot(at, move w)
+        if w.session.scene.scroll_range_of(feed_id()) is .Some(range) {
+            let y = w.session.scene.scroll_of(feed_id())
+            if s.follow && range.most == s.last_most && y < s.last_y - 1.0 { s.follow = false }
+            if !s.follow && y >= range.most - 2.0 { s.follow = true }
+            if s.follow && y < range.most - 0.5 {
+                moved = w.session.scene.eph.scroll_by(feed_id(), range.most - y, range.most, w.session.scene.now_ns)
+                y = range.most
+            }
+            s.last_most = range.most
+            s.last_y = y
+        }
+    }
+    if moved || s.follow != followed { r.invalidate(.Main) }
+    if s.settle > 0 {
+        s.settle -= 1
+        r.wake_now()
+    }
+}
+
+fn window(h: Hub) -> u8
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Process, ui.WindowHost, ui.desktop.CredentialHost, ui.desktop.Host }
+{
+    if h.sys.data == std.path.join(h.sys.home, "Library/Application Support/Hemoglobin") { let _ = carry_over(h.sys, old_data(h.sys)) }
+    prepare(h.sys)
+    let s = App.start(h.sys)
+    h.control.with { mut c => for g in s.settings.always { c.always.push(always_key(g.cwd, g.rule)) } }
+    first_checks(h, mut s)
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    let wake = h.wake_fd()
+    while r.next(
+        mut s,
+        { s, mut sh => windows(s, mut sh, wake) },
+        { _w, s, mut v => draw(s, mut v) },
+        { mut s, move msg, mut cmds => update(h, mut s, msg, mut cmds) },
+    ) { pin(mut r, mut s) }
+    0
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, tls.awslc.Sys, tls.awslc.Live, http.tls.Live, http.DnsLookup, std.tasks.PoolTasks
+        ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, ui.desktop.KeychainSys, ui.desktop.CredentialHost.Live
+    } {
+        let h = Hub.open() catch { std.sys.IoError { .. } => return 1 }
+        defer h.close()
+        scope {
+            let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for lane in 0..LANES { crew.push(fork { worker(h, lane) }) }
+            let first = std.sys.Env.arg(0) ?? ""
+            let code = if first == "--turn" { cli_turn(h) } else if first == "--icon" { draw_icon() } else { window(h) }
+            h.shut()
+            for t in move crew { t.join_ok() }
+            code
+        }
+    }
+}

@@ -1,0 +1,191 @@
+/// Saves a project's files before each turn, so Hemoglobin can tell what a turn changed and let another
+/// model start from the same place. The saved files live in Hemoglobin's own folder, in a Git store that
+/// is separate from the project's, so the project and its history are never touched.
+namespace hemoglobin
+
+/// Never saved: files that usually hold keys, and folders that are only downloaded again.
+const NEVER_SAVED: str = ".git\n.DS_Store\n.env\n.env.*\n!.env.example\n*.pem\n*.key\n*.p12\n*.pfx\n*.p8\nid_rsa*\nid_ed25519*\n.netrc\n.npmrc\nnode_modules/\n.venv/\n__pycache__/\n"
+/// A folder that is not a Git project is saved only up to this many files.
+const MOST_FILES: u64 = 20_000
+
+/// Where copies for other models to work in are kept.
+pub fn copies_dir(m: Machine) -> str needs { std.sys.Fs } { real_path(m, "/", "${m.data} Replays") }
+
+/// Whether `cwd` is in a copy made for another model.
+pub fn is_copy(m: Machine, cwd: str) -> bool needs { std.sys.Fs } { cwd.contains(" Replays/") && inside(copies_dir(m), cwd) }
+
+/// The project a copy was made from, written beside it where the model cannot change it.
+fn copied_from(m: Machine, cwd: str) -> Option<str> needs { std.sys.Fs } {
+    if !is_copy(m, cwd) { return .None }
+    let dir = copies_dir(m)
+    let rest = cwd[std.num.min(dir.len() + 1, cwd.len())..].clone()
+    let id = rest[..std.text.find(rest, "/") ?? rest.len()].clone()
+    let root = std.sys.Fs.read_text(std.path.join(dir, "$id/origin")) ?? return .None
+    .Some(root.trim().clone())
+}
+
+struct Shelf { store: str, index: str, root: str }
+
+fn shelf(m: Machine, cwd: str) -> Shelf needs { std.sys.Fs } {
+    let root = folder_root(m, cwd)
+    let store = std.path.join(m.data, "snapshots/${short_hash(project_root(m, cwd))}")
+    Shelf { index: std.path.join(store, "index-${short_hash(root)}"), store, root }
+}
+
+fn short_hash(text: str) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))[..24].clone() }
+
+/// Runs Git against Hemoglobin's own store, with none of the user's Git settings, hooks or filters.
+/// Returns whether it ended well and what it printed, or nothing if it took too long.
+/// A project can hold other repositories, and Git follows their settings, which can name programs
+/// to run. So Git runs in the sandbox, and can write only to the store and to Hemoglobin's copies.
+fn git(m: Machine, s: Shelf, args: Vec<str>, seconds: u64) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Process } {
+    let walls = sandbox_profile(m, "", "", real_path(m, "/", m.tmp))
+    for d in [real_path(m, "/", s.store), copies_dir(m), gathered_dir(m)] { walls.push("(allow file-read* file-write* (subpath ${sb(d)}))\n") }
+    let argv: Vec<str> = ["/usr/bin/sandbox-exec", "-p", walls, "/usr/bin/git", "-c", "core.fsmonitor=false", "-c", "core.excludesFile=${std.path.join(s.root, ".git/info/exclude")}"]
+    for a in args { argv.push(a.clone()) }
+    let cmd = std.sys.argv_command(argv)
+    let env: Vec<str> = []
+    for e in m.env { if !e.starts_with("GIT_") { env.push(e.clone()) } }
+    for e in ["GIT_DIR=${s.store}", "GIT_WORK_TREE=${s.root}", "GIT_INDEX_FILE=${s.index}", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0"] { env.push(e.clone()) }
+    cmd.env = .Some(env)
+    std.sys.in_dir(mut cmd, s.root)
+    run_quiet(move cmd, seconds)
+}
+
+fn run_quiet(move cmd: std.sys.Command, seconds: u64) -> Option<(bool, str)> needs { std.sys.Process } {
+    cmd.stdout = .Capture
+    cmd.stderr = .Null
+    std.sys.timeout(mut cmd, seconds * 1_000_000_000)
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .None }
+    if out.timed_out { return .None }
+    let ok = if out.status is .Code { code } { code == 0 } else { false }
+    .Some((ok, out.stdout))
+}
+
+fn run_plain(m: Machine, argv: Vec<str>, seconds: u64) -> Option<(bool, str)> needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.env = .Some(m.env.clone())
+    run_quiet(move cmd, seconds)
+}
+
+/// Saves the files as they are and returns the name of that state, or an empty text if they
+/// cannot be saved.
+pub fn save_files(m: Machine, cwd: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let s = shelf(m, cwd)
+    let skip = std.path.join(s.store, "too-large")
+    if is_broad(m, s.root) || (std.sys.Fs.exists(skip) ?? false) { return "" }
+    if !(std.sys.Fs.exists(std.path.join(s.store, "HEAD")) ?? false) {
+        let _ = try std.sys.Fs.make_dir_all(s.store)
+        if !(std.sys.Fs.exists(std.path.join(s.root, ".git")) ?? false) {
+            let count = run_plain(m, ["/bin/sh", "-c", "find \"$$1\" -type f -not -path '*/node_modules/*' 2>/dev/null | head -n ${MOST_FILES + 1} | wc -l", "sh", s.root.clone()], 5)
+            let small = if count is .Some((_, n)) { (std.text.parse_u64(n.trim()) ?? MOST_FILES + 1) <= MOST_FILES } else { false }
+            if !small {
+                let _ = try std.sys.Fs.write_atomic(skip, "")
+                return ""
+            }
+        }
+        let _ = run_plain(m, ["/usr/bin/git", "init", "-q", "--bare", "--template=", s.store.clone()], 10)
+        for (k, x) in [("core.bare", "false"), ("core.quotePath", "false"), ("core.autocrlf", "false"), ("gc.autoDetach", "false")] {
+            let _ = git(m, s, ["config", k.clone(), x.clone()], 5)
+        }
+        let info = std.path.join(s.store, "info")
+        let _ = try std.sys.Fs.make_dir_all(info)
+        let _ = try std.sys.Fs.write_atomic(std.path.join(info, "exclude"), NEVER_SAVED)
+        // Files are saved byte for byte, whatever the project's own settings say.
+        let _ = try std.sys.Fs.write_atomic(std.path.join(info, "attributes"), "* -text -filter -ident -working-tree-encoding\n")
+    }
+    if git(m, s, ["add", "-A", "--ignore-errors", "."], 25).is_none() {
+        // A half-finished save leaves its lock behind.
+        let _ = try std.sys.Fs.remove("${s.index}.lock")
+        let _ = try std.sys.Fs.write_atomic(skip, "")
+        return ""
+    }
+    if git(m, s, ["write-tree"], 10) is .Some((true, tree)) { tree.trim().clone() } else { "" }
+}
+
+/// The files that differ between two saved states.
+pub fn compare(m: Machine, cwd: str, from: str, to: str) -> Option<Vec<Change>> needs { std.sys.Fs, std.sys.Process } {
+    if from.is_empty() || to.is_empty() { return .None }
+    let out: Vec<Change> = []
+    if from == to { return .Some(out) }
+    let .Some((true, text)) = git(m, shelf(m, cwd), ["diff-tree", "-r", "--numstat", "--no-renames", from.clone(), to.clone()], 10) else { return .None }
+    for l in text.lines() {
+        let p = l.split("\t")
+        if p.len() == 3 { out.push(Change { path: p[2].clone(), added: std.text.parse_u64(p[0]) ?? 0, removed: std.text.parse_u64(p[1]) ?? 0 }) }
+    }
+    .Some(out)
+}
+
+/// Clears out states nothing has needed for two weeks. Quick when there is nothing to do.
+pub fn clear_old(m: Machine, cwd: str) needs { std.sys.Fs, std.sys.Process } {
+    let s = shelf(m, cwd)
+    if std.sys.Fs.exists(std.path.join(s.store, "HEAD")) ?? false { let _ = git(m, s, ["gc", "--auto", "-q"], 60) }
+}
+
+/// Copies the project `cwd` is in and puts the copy back to the state `tree`, or leaves it as the
+/// project is now if `tree` is empty. Returns the folder that matches `cwd`, or why it failed.
+pub fn copy_project(m: Machine, cwd: str, tree: str, id: str) -> (str, str) needs { std.sys.Fs, std.sys.Process } {
+    let root = folder_root(m, cwd)
+    if is_broad(m, root) { return ("", "This folder is too broad to copy. Choose a project folder instead.") }
+    let base = std.path.join(copies_dir(m), id)
+    let to = std.path.join(base, std.path.file_name(root) ?? "project")
+    if !((try std.sys.Fs.make_dir_all(base)) is .Ok(_)) || !((try std.sys.Fs.write_atomic(std.path.join(base, "origin"), project_root(m, cwd))) is .Ok(_)) { return ("", "Could not make a folder for the copy. Check free disk space.") }
+    // Copies share their contents with the originals on disk until one of them changes.
+    if !(run_plain(m, ["/bin/cp", "-cRp", root.clone(), to.clone()], 180) is .Some((true, _))) { return ("", "Could not copy the project. It may be very large, or hold files Hemoglobin may not read.") }
+    let inner = std.path.join(to, ".git")
+    if !(std.sys.Fs.read_text(inner) ?? "").is_empty() {
+        // A linked worktree's .git points back at the real repository, so the copy does without it.
+        let _ = try std.sys.Fs.remove(inner)
+    } else if std.sys.Fs.exists(inner) ?? false {
+        // Nothing done in a copy should reach the project's remotes.
+        if run_plain(m, ["/usr/bin/git", "-C", to.clone(), "remote"], 10) is .Some((true, names)) {
+            for n in names.lines() { let _ = run_plain(m, ["/usr/bin/git", "-C", to.clone(), "remote", "remove", n.trim().clone()], 10) }
+        }
+    }
+    let place = "$to${cwd[root.len()..]}"
+    if tree.is_empty() { return (place, "") }
+    if save_files(m, to).is_empty() || !(git(m, shelf(m, to), ["read-tree", "-u", "--reset", tree.clone()], 60) is .Some((true, _))) || save_files(m, to) != tree {
+        return ("", "Could not put the copy back to how the project was before this turn. Saved states may be cleared after two weeks.")
+    }
+    let _ = try std.sys.Fs.make_dir_all(place)
+    (place, "")
+}
+
+test "a turn's changes are found, and a copy starts from where the turn began" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("hemoglobin")?
+        defer std.test.TempDir.close_quiet(move d)
+        let m = Machine { data: std.path.join(d.path(), "data"), ..Machine.read() }
+        let p = real_path(m, "/", std.path.join(d.path(), "work"))
+        std.sys.Fs.make_dir_all(std.path.join(p, "src"))?
+        std.sys.Fs.write_atomic(std.path.join(p, "src/a.txt"), "one\r\n")?
+        std.sys.Fs.write_atomic(std.path.join(p, "gone.txt"), "x")?
+        std.sys.Fs.write_atomic(std.path.join(p, ".env"), "KEY=1")?
+        assert run_plain(m, ["/usr/bin/git", "-C", p.clone(), "init", "-q"], 10) is .Some((true, _))
+        assert run_plain(m, ["/usr/bin/git", "-C", p.clone(), "remote", "add", "origin", "https://example.invalid/x.git"], 10) is .Some((true, _))
+        let clean = run_plain(m, ["/usr/bin/git", "-C", p.clone(), "count-objects"], 10)
+        let before = save_files(m, p)
+        assert before.len() == 40 && save_files(m, p) == before
+        std.sys.Fs.write_atomic(std.path.join(p, "src/a.txt"), "two\n")?
+        std.sys.Fs.write_atomic(std.path.join(p, "new é.txt"), "n\n")?
+        std.sys.Fs.remove(std.path.join(p, "gone.txt"))?
+        let after = save_files(m, p)
+        let changes = compare(m, p, before, after) ?? []
+        assert changes.len() == 3 && changes.any({ c => c.path == "new é.txt" && c.added == 1 }) && changes.any({ c => c.path == "src/a.txt" })
+        // The project's own repository holds nothing of this.
+        assert (clean ?? (false, "a")).1 == (run_plain(m, ["/usr/bin/git", "-C", p.clone(), "count-objects"], 10) ?? (false, "b")).1
+
+        let sub = std.path.join(p, "src")
+        let (at, why) = copy_project(m, sub, before, "c1")
+        assert why.is_empty() && at.ends_with("/work/src") && is_copy(m, at) && !is_copy(m, p)
+        let copy = std.path.parent(at) ?? ""
+        assert std.sys.Fs.read_text(std.path.join(copy, "src/a.txt"))? == "one\r\n" && std.sys.Fs.read_text(std.path.join(copy, "gone.txt"))? == "x"
+        assert !std.sys.Fs.exists(std.path.join(copy, "new é.txt"))? && std.sys.Fs.read_text(std.path.join(copy, ".env"))? == "KEY=1"
+        assert std.sys.Fs.read_text(std.path.join(p, "src/a.txt"))? == "two\n"
+        assert (run_plain(m, ["/usr/bin/git", "-C", copy.clone(), "remote"], 10) ?? (false, "x")).1.is_empty()
+        // Memory and rules are those of the project it came from.
+        assert project_root(m, at) == p && folder_root(m, at) == copy
+        assert copy_project(m, p, "0000000000000000000000000000000000000000", "c2").1.contains("two weeks")
+        assert save_files(m, m.home).is_empty()
+    }
+}

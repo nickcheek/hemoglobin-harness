@@ -1,0 +1,356 @@
+/// The page where the user asks what a change could break, chooses which projects may be read, and
+/// reads the reports.
+namespace hemoglobin
+
+pub enum ImpactMsg {
+    Open(bool)
+    Type(ui.FieldChange)
+    Allow(str)
+    AddFolder
+    Ask
+    Stop
+    Show(str)
+    /// Opens the file in Finder, at its place in the user's own project.
+    Reveal { project: str, file: str }
+    /// Takes the report into the open tab with the next message.
+    Use(str)
+    NoUse
+    Delete(str)
+    Undo
+}
+
+pub struct ImpactPage {
+    pub open: bool = false
+    pub field: ui.TextField = ui.TextField {}
+    /// Projects Hemoglobin knows of, and those the user lets it read here.
+    pub known: Vec<str> = []
+    pub allowed: Vec<str> = []
+    pub list: Vec<Impact> = []
+    pub shown: str = ""
+    pub study: Option<Study> = .None
+    /// The report that goes with the next message.
+    pub brief: str = ""
+    pub gone: Option<Impact> = .None
+}
+
+/// The projects the user has worked in, and any added here, by name.
+fn known_projects(m: Machine, s: App) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let all: Vec<str> = s.impact.allowed.clone()
+    for i in 0..s.settings.threads.len() { if s.settings.threads[i].cwd != s.loose { all.push(project_root(m, s.settings.threads[i].cwd)) } }
+    for root in all { if !out.contains(root) && !is_broad(m, root) && (std.sys.Fs.exists(root) ?? false) { out.push(root.clone()) } }
+    out.sort_by_key({ r => (std.path.file_name(r) ?? "").lower() })
+    out
+}
+
+pub fn on_impact(h: Hub, mut s: App, move msg: ImpactMsg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, ui.desktop.CredentialHost, ui.desktop.Host } {
+    let m = h.sys.clone()
+    s.note = ""
+    match move msg {
+        .Open(on) => {
+            s.impact.open = on
+            s.impact.gone = .None
+            if !on { return cmds.focus(composer_id()) }
+            s.accounts_open = false
+            s.page.open = false
+            s.look.open = false
+            s.probe.open = false
+            s.shelf.open = false
+            s.impact.allowed = load_allowed(m)
+            s.impact.known = known_projects(m, s)
+            s.impact.list = load_impacts(m)
+            // Files left by a study that Hemoglobin was closed in the middle of.
+            if s.impact.study.is_none() { h.give(CHORES, .ClearGathered { id: "" }) }
+            cmds.focus(ui.key("root").child("main").child("body").child("impact").child("in").child("ask").child("question"))
+        }
+        .Type(change) => { let _ = s.impact.field.apply_change(change) }
+        .Allow(root) => {
+            if s.impact.allowed.contains(root) { s.impact.allowed.retain({ r => r != root }) } else if s.impact.allowed.len() >= MOST_PROJECTS { s.note = "Up to $MOST_PROJECTS projects can be read at once." } else { s.impact.allowed.push(root) }
+            if !save_allowed(m, s.impact.allowed) { s.note = "Could not save that. Check free disk space." }
+        }
+        .AddFolder => {
+            let picked = ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                title: .Some("Choose a project Hemoglobin may read"), prompt: .Some("Allow reading"), can_choose_files: false, can_choose_directories: true
+            }) catch { _ => .None }
+            let .Some(paths) = picked else { return }
+            if paths.is_empty() { return }
+            let root = folder_root(m, real_path(m, "/", paths[0]))
+            if is_broad(m, root) || is_secret(m, root) {
+                s.note = "That folder is too broad or private. Choose one project."
+                return
+            }
+            if !s.impact.known.contains(root) { s.impact.known.push(root.clone()) }
+            if !s.impact.allowed.contains(root) { return cmds.send(.Impact(.Allow(root))) }
+        }
+        .Ask => {
+            let question = s.impact.field.value.trim().clone()
+            if question.is_empty() || s.impact.study.is_some() { return }
+            let .Some(t) = s.thread() else {
+                s.note = "Open a tab first. Its model does the reading."
+                return
+            }
+            if !s.ready(s.account_at(s.loaded[t].account)) {
+                s.note = "This tab’s account is not set up. Open Accounts, or choose another tab."
+                return
+            }
+            let roots: Vec<str> = []
+            for r in s.impact.known { if s.impact.allowed.contains(r) { roots.push(r.clone()) } }
+            if roots.is_empty() {
+                s.note = "Choose at least one project Hemoglobin may read."
+                return
+            }
+            let id = "r${now_ms()}"
+            let me = s.loaded[t].clone()
+            s.impact.study = .Some(Study {
+                id: id.clone(), question: question.clone(), account: me.account.clone(), model: me.model.clone(), effort: me.effort.clone(), began: std.sys.Clock.now()
+                report: Impact { id: id.clone(), question: question.clone(), when: now_ms(), account: me.account.clone(), model: me.model.clone() }
+            })
+            s.impact.shown = ""
+            h.give(CHORES, .Gather { id, question, roots })
+        }
+        .Stop => {
+            let .Some(x) = s.impact.study.clone() else { return }
+            // While files are still being copied there is no turn to stop, so the study is dropped.
+            if s.run_of(x.thread) is .Some(r) { h.stop(s.runs[r].id) } else { s.impact.study = .None }
+        }
+        .Show(id) => { s.impact.shown = if s.impact.shown == id { "" } else { id } }
+        .Reveal { project, file } => {
+            for r in s.impact.list { if r.id == s.impact.shown { for x in r.sources { if x.name == project {
+                let at = std.path.join(x.root, file)
+                if std.sys.Fs.exists(at) ?? false { let _ = try ui.desktop.reveal_file(at) } else { s.note = "$file is no longer there." }
+            } } } }
+        }
+        .Use(id) => {
+            if s.thread().is_none() {
+                s.note = "Open a tab first."
+                return
+            }
+            s.impact.brief = id
+            s.impact.open = false
+            if s.field.value.is_empty() && s.above.is_empty() { s.field.set("Plan this change using the impact report.") }
+            cmds.focus(composer_id())
+        }
+        .NoUse => {
+            s.impact.brief = ""
+            cmds.focus(composer_id())
+        }
+        .Delete(id) => {
+            for r in s.impact.list { if r.id == id { s.impact.gone = .Some(r.clone()) } }
+            s.impact.list.retain({ r => r.id != id })
+            if s.impact.brief == id { s.impact.brief = "" }
+            drop_impact(m, id)
+        }
+        .Undo => {
+            let gone = s.impact.gone.clone()
+            s.impact.gone = .None
+            if gone is .Some(r) {
+                if !save_impact(m, r) { s.note = "Could not save the report. Check free disk space." }
+                s.impact.list.push(r.clone())
+                s.impact.list.sort_by_key({ x => std.u64.MAX - x.when })
+            }
+        }
+    }
+}
+
+/// What the study is doing now, in a few words.
+fn study_state(s: App, x: Study) -> str {
+    if x.thread.is_empty() { return "Copying the projects’ files and finding shared names" }
+    let .Some(t) = s.find(x.thread) else { return "Finishing" }
+    let read: u64 = 0
+    let last = ""
+    for r in s.loaded[t].rows { if r.kind == "tool" {
+        read += 1
+        last = r.title.clone()
+    } }
+    if read == 0 { return "${x.model} is starting" }
+    let cut = "/${x.id}/"
+    if (try std.text.find(last, cut)) is .Ok(at) { last = last[(at + cut.len())..].clone() }
+    "${x.model}, step $read: ${clipped(first_line(last), 70)}"
+}
+
+pub fn impact_page(s: App, mut v: ui.View<Msg>) {
+    let k = ink()
+    let wide = std.num.min(720.0, v.width() - SIDE - 56.0)
+    let page = v.style(ui.Style { pad: ui.Insets { left: (v.width() - SIDE - wide) / 2.0, top: 52.0, right: 0.0, bottom: 40.0 } })
+    let card = v.style(ui.Style { bg: .Some(k.raised), radius: 12.0, border_w: 1.0, border: .Some(k.line), pad: ui.Insets.xy(14.0, 10.0) })
+    v.scroll("impact", ui.Box { h: .Fill, style: page }) { mut v => v.col("in", ui.Box { w: .Fixed { pt: wide }, gap: 10.0 }) { mut v =>
+        v.row("top", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            write(mut v, "title", "Impact", 24.0, ui.FACE_SEMIBOLD, k.text)
+            v.space()
+            soft_button(mut v, "done", "Done", false, .Impact(.Open(false)))
+        }
+        write(mut v, "about", "Describe a change and see what else it could break, across the projects you choose. They are read from a copy, and nothing in them is changed.", 13.5, ui.FACE_REGULAR, k.soft)
+        if s.impact.study is .Some(x) {
+            v.col("busy", ui.Box { style: card, gap: 6.0 }) { mut v =>
+                write(mut v, "q", x.question, 14.0, ui.FACE_MEDIUM, k.text)
+                v.row("now", ui.Box { gap: 9.0, align: .Center }) { mut v =>
+                    ui.kit.spinner(mut v, "spin", 13.0, k.accent)
+                    let state = study_state(s, x)
+                    hug(mut v, "state", fit(mut v, state, ui.Font.sized(13.0, ui.FACE_REGULAR), wide - 150.0), 13.0, k.soft)
+                    v.space()
+                    soft_button(mut v, "stop", "Stop", false, .Impact(.Stop))
+                }
+            }
+        } else {
+            v.row("ask", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                let id = v.scope_id().child("question")
+                let st = v.style(ui.Style {
+                    pad: ui.Insets.xy(11.0, 8.0), radius: 8.0, focus_for: id, bg: .Some(k.raised), border_w: 1.0, border: .Some(k.line)
+                    color: .Some(if s.impact.field.value.is_empty() { k.faint } else { k.text })
+                })
+                v.text_field("question", "If I change how device settings are stored, what else could break?", s.impact.field, ui.FieldSpec { style: st }, { move c => Msg.Impact(.Type(c)) })
+                v.on_key(.Enter, ui.Mods {}, .Impact(.Ask))
+                main_button(mut v, "go", "Check", .Impact(.Ask))
+            }
+            if s.thread() is .Some(t) { write(mut v, "who", "The open tab’s model, ${s.loaded[t].model}, does the reading. Files it opens are sent to ${account_name(s, s.loaded[t].account)}, on your key or plan.", 12.5, ui.FACE_REGULAR, k.faint) }
+        }
+        if !s.note.is_empty() { write(mut v, "note", s.note, 13.0, ui.FACE_REGULAR, k.accent) }
+        if s.impact.gone.is_some() {
+            v.row("undo", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                hug(mut v, "text", "The report was deleted.", 13.0, k.soft)
+                soft_button(mut v, "go", "Undo", true, .Impact(.Undo))
+            }
+        }
+        if !s.impact.list.is_empty() { heading(mut v, "reports", "Reports", "") }
+        for r in s.impact.list { report_line(s, mut v, r, wide, card) }
+        heading(mut v, "may-head", "Projects it may read", "Only the ones you tick. Files that Git ignores and files that usually hold keys are left out.")
+        v.col("may", ui.Box { gap: 1.0 }) { mut v =>
+            for i in 0..s.impact.known.len() {
+                let root = s.impact.known[i].clone()
+                let on = s.impact.allowed.contains(root)
+                let st = v.style(ui.Style { radius: 8.0, hover_bg: .Some(k.wash), pad: ui.Insets.xy(8.0, 0.0) })
+                v.row("p$i", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: 9.0, style: st }) { mut v =>
+                    press(mut v, "${s.folder_name(root)}, ${if on { "may be read" } else { "not read" }}", .Impact(.Allow(root.clone())))
+                    symbol(mut v, "tick", if on { "checkmark.circle.fill" } else { "circle" }, 16.0, 14.0, if on { k.accent } else { k.faint })
+                    hug(mut v, "name", s.folder_name(root), 13.5, if on { k.text } else { k.soft })
+                    v.decorative()
+                    v.space()
+                    let dir = std.path.parent(root) ?? ""
+                    hug(mut v, "where", fit(mut v, dir, ui.Font.sized(12.0, ui.FACE_REGULAR), wide - 260.0), 12.0, k.faint)
+                    v.decorative()
+                }
+            }
+        }
+        v.row("add", ui.Box {}) { mut v => soft_button(mut v, "go", "Add a project", true, .Impact(.AddFolder)) }
+    } }
+}
+
+fn level_ink(level: str) -> ui.Color {
+    let k = ink()
+    match level { "high" => k.bad, "medium" => k.accent, "low" | "none" => k.good, _ => k.soft }
+}
+
+fn report_line(s: App, mut v: ui.View<Msg>, r: Impact, wide: f32, card: ui.StyleId) {
+    let k = ink()
+    let open = s.impact.shown == r.id
+    let st = v.style(ui.Style { radius: 9.0, hover_bg: .Some(k.wash), bg: if open { .Some(k.wash) } else { .None }, pad: ui.Insets.xy(10.0, 0.0) })
+    v.row("r${r.id}", ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, gap: 10.0, style: st }) { mut v =>
+        press(mut v, "${r.question}. ${level_words(r.level)}", .Impact(.Show(r.id.clone())))
+        symbol(mut v, "fold", if open { "chevron.down" } else { "chevron.right" }, 12.0, 9.0, k.faint)
+        hug(mut v, "q", fit(mut v, r.question, ui.Font.sized(14.0, ui.FACE_REGULAR), wide - 230.0), 14.0, k.text)
+        v.decorative()
+        v.space()
+        hug(mut v, "level", level_words(r.level), 12.5, level_ink(r.level))
+        v.decorative()
+    }
+    if open { v.col("d${r.id}", ui.Box { gap: 10.0 }) { mut v => report_body(mut v, r, wide, card) } }
+}
+
+fn sure_words(x: Hit) -> str { if !x.checked { "Not confirmed" } else { match x.sure { "certain" => "Will break", "likely" => "Likely to break", _ => "Worth a look" } } }
+
+fn report_body(mut v: ui.View<Msg>, r: Impact, wide: f32, card: ui.StyleId) {
+    let k = ink()
+    v.col("sum", ui.Box { style: card, gap: 8.0 }) { mut v =>
+        write(mut v, "text", r.summary, 14.0, ui.FACE_REGULAR, k.text)
+        let names: Vec<str> = []
+        for x in r.sources { if x.read { names.push(x.name.clone()) } }
+        let cost = if r.cost > 0 { ", ${money(r.cost)}" } else { "" }
+        write(mut v, "by", "${r.model} read ${std.text.join(names, ", ")} on ${day_of(r.when)}, in ${spell(r.took)}$cost.", 12.5, ui.FACE_REGULAR, k.faint)
+        for i in 0..r.sources.len() { if !r.sources[i].read { write(mut v, "not$i", "${r.sources[i].name} was not read. ${r.sources[i].why}", 12.5, ui.FACE_REGULAR, k.bad) } }
+        if !r.whole { write(mut v, "part", "The projects are large, so the search for shared names did not cover every file.", 12.5, ui.FACE_REGULAR, k.accent) }
+        v.row("go", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            main_button(mut v, "use", "Use in this tab", .Impact(.Use(r.id.clone())))
+            soft_button(mut v, "copy", "Copy report", false, .CopyText(r.told()))
+            v.space()
+            soft_button(mut v, "delete", "Delete", true, .Impact(.Delete(r.id.clone())))
+        }
+    }
+    for x in 0..r.sources.len() {
+        let mine: Vec<u64> = []
+        // What will break comes first in each project.
+        for want in ["certain", "likely", "possible"] { for i in 0..r.hits.len() { if r.hits[i].project == r.sources[x].name && r.hits[i].sure == want { mine.push(i) } } }
+        if mine.is_empty() { continue }
+        heading(mut v, "h$x", r.sources[x].name, plural(mine.len(), "place"))
+        for i in mine { hit_card(mut v, i, r.hits[i], wide, card) }
+    }
+    let lost: Vec<str> = []
+    for i in r.hits { if !r.sources.any({ x => x.name == i.project }) { lost.push("${i.project}/${i.file}: ${i.what}") } }
+    said_list(mut v, "lost", "In projects that were not read", "", lost)
+    if !r.missed.is_empty() {
+        heading(mut v, "missed-head", "Not covered", "These files use the closest names, but the report says nothing about them.")
+        v.col("missed", ui.Box { style: card, gap: 5.0 }) { mut v => for i in 0..r.missed.len() { place_row(mut v, "m$i", r.missed[i].project, r.missed[i].file, r.missed[i].line, area_name(r.missed[i].area), wide) } }
+    }
+    said_list(mut v, "unknown", "Could not tell", "", r.unknown)
+    said_list(mut v, "order", "Suggested order", "", r.order)
+    said_list(mut v, "safe", "Checked and not affected", "", r.safe)
+    let both: Vec<Link> = []
+    for l in r.links { if l.projects().len() > 1 && both.len() < 12 { both.push(l.clone()) } }
+    if !both.is_empty() {
+        heading(mut v, "links-head", "Names the projects share", "Found by Hemoglobin, without a model. Spellings are treated as one, such as device_settings and deviceSettings.")
+        v.col("links", ui.Box { style: card, gap: 5.0 }) { mut v => for i in 0..both.len() {
+            v.row("l$i", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                let where = std.text.join(both[i].projects(), ", ")
+                hug(mut v, "name", fit(mut v, both[i].name, ui.Font.sized(13.0, ui.FACE_REGULAR), wide / 2.0 - 20.0), 13.0, k.text)
+                v.space()
+                hug(mut v, "where", fit(mut v, "$where · ${plural(both[i].places.len() + both[i].more, "file")}", ui.Font.sized(12.5, ui.FACE_REGULAR), wide / 2.0 - 40.0), 12.5, k.faint)
+            }
+        } }
+    }
+}
+
+fn place_row(mut v: ui.View<Msg>, key: str, project: str, file: str, line: u64, note: str, wide: f32) {
+    let k = ink()
+    v.row(key, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        press(mut v, "Show $file in Finder", .Impact(.Reveal { project: project.clone(), file: file.clone() }))
+        let text = "$project/$file${if line > 0 { ":$line" } else { "" }}"
+        hug(mut v, "file", fit(mut v, text, ui.Font.sized(12.5, ui.FACE_REGULAR), wide - 170.0), 12.5, k.soft)
+        v.decorative()
+        v.space()
+        hug(mut v, "note", note, 12.0, k.faint)
+        v.decorative()
+    }
+}
+
+fn hit_card(mut v: ui.View<Msg>, i: u64, x: Hit, wide: f32, card: ui.StyleId) {
+    let k = ink()
+    v.col("hit$i", ui.Box { style: card, gap: 5.0 }) { mut v =>
+        v.row("top", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            hug(mut v, "sure", sure_words(x), 12.5, if !x.checked { k.faint } else { match x.sure { "certain" => k.bad, "likely" => k.accent, _ => k.soft } })
+            v.space()
+            hug(mut v, "area", area_name(x.area), 12.5, k.faint)
+        }
+        write(mut v, "what", x.what, 14.0, ui.FACE_REGULAR, k.text)
+        if !x.why.is_empty() { write(mut v, "why", x.why, 13.0, ui.FACE_REGULAR, k.soft) }
+        if !x.fix.is_empty() { write(mut v, "fix", "To do: ${x.fix}", 13.0, ui.FACE_REGULAR, k.soft) }
+        place_row(mut v, "at", x.project, x.file, x.line, "", wide)
+        if x.checked { code(mut v, "quote", "", x.quote) } else { write(mut v, "unsure", "Hemoglobin did not find the line the model quoted in this file, so check it yourself.", 12.5, ui.FACE_REGULAR, k.accent) }
+    }
+}
+
+fn said_list(mut v: ui.View<Msg>, key: str, title: str, note: str, list: Vec<str>) {
+    let k = ink()
+    if list.is_empty() { return }
+    heading(mut v, "$key-head", title, note)
+    v.col(key, ui.Box { gap: 5.0 }) { mut v => for i in 0..list.len() { write(mut v, "t$i", "${if key == "order" { "${i + 1}." } else { "•" }} ${list[i]}", 13.5, ui.FACE_REGULAR, k.soft) } }
+}
+
+/// Shows that a report goes with the next message.
+pub fn impact_chip(s: App, mut v: ui.View<Msg>) {
+    let k = ink()
+    for r in s.impact.list { if r.id == s.impact.brief {
+        v.row("brief", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+            hug(mut v, "text", "With impact report: ${clipped(r.question, 60)}", 12.5, k.accent)
+            icon_button(mut v, "drop", "Leave the report out", "xmark", 24.0, 9.0, k.soft, .None, 6.0, .Impact(.NoUse))
+        }
+    } }
+}

@@ -1,0 +1,197 @@
+/// Finds the names that projects share: tables, endpoints, settings and types that turn up in more
+/// than one of them, however each language spells them. This runs on the Mac, without a model.
+namespace hemoglobin
+
+/// Files larger than this are data or built output rather than source.
+const LARGEST_FILE: u64 = 400_000
+const MOST_SCANNED: u64 = 60_000_000
+const MOST_PLACES: u64 = 40
+const MOST_LINKS: u64 = 60
+
+/// One line in one project. `area` is what kind of file it is in.
+@derive(std.Json)
+pub struct Spot { pub project: str, pub file: str, pub line: u64, pub area: str = "" }
+
+/// A name and where it is used. `score` is how many of the question's words it holds.
+@derive(std.Json)
+pub struct Link { pub name: str, pub score: u64 = 0, pub places: Vec<Spot> = [], pub more: u64 = 0 }
+
+pub fn Link.projects(l: Link) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in l.places { if !out.contains(p.project) { out.push(p.project.clone()) } }
+    out
+}
+
+/// What a file is for, judged by where it is and how it ends.
+pub fn area_of(file: str) -> str {
+    let f = "/${file.lower()}"
+    let name = std.path.file_name(f) ?? f
+    if f.contains("/test") || f.contains("/spec") || f.contains("__tests__") || name.contains(".test.") || name.contains(".spec.") || name.contains("_test.") || name.starts_with("test_") { return "test" }
+    if name.ends_with(".sql") || name.ends_with(".prisma") || f.contains("migration") || name.contains("schema.") || f.contains("/schema") || f.contains("/models/") { return "schema" }
+    if name.ends_with(".proto") || name.ends_with(".graphql") || f.contains("openapi") || f.contains("swagger") || f.contains("route") || f.contains("controller") || f.contains("/api/") || f.contains("handler") || f.contains("endpoint") { return "api" }
+    if f.contains("job") || f.contains("worker") || f.contains("cron") || f.contains("queue") || f.contains("consumer") || f.contains("schedul") { return "job" }
+    if [".tsx", ".jsx", ".vue", ".svelte", ".css", ".html", ".swift", ".kt"].any({ e => name.ends_with(e) }) || f.contains("/component") || f.contains("/screens/") || f.contains("/views/") || f.contains("/pages/") { return "frontend" }
+    if [".md", ".txt", ".rst"].any({ e => name.ends_with(e) }) { return "docs" }
+    if [".json", ".yml", ".yaml", ".toml", ".ini", ".plist"].any({ e => name.ends_with(e) }) { return "config" }
+    "code"
+}
+
+pub fn area_name(area: str) -> str {
+    match area {
+        "schema" => "Database"
+        "api" => "API"
+        "job" => "Background job"
+        "frontend" => "App or website"
+        "test" => "Test"
+        "docs" => "Document"
+        "config" => "Settings file"
+        _ => "Code"
+    }
+}
+
+fn is_upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+fn is_letter(b: u8) -> bool { is_upper(b) || (b >= 'a' && b <= 'z') || b >= 128 }
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// `deviceSettings`, `device_settings`, `DEVICE-SETTINGS` and `DeviceSetting` all read
+/// `device setting`.
+pub fn common_name(name: str) -> str {
+    let bytes = std.bytes.of_str(name)
+    let words: Vec<str> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    while i <= bytes.len() {
+        let gap = i == bytes.len() || !(is_letter(bytes[i]) || is_digit(bytes[i]))
+        let hump = !gap && i > from && is_upper(bytes[i]) && (!is_upper(bytes[i - 1]) || (i + 1 < bytes.len() && is_letter(bytes[i + 1]) && !is_upper(bytes[i + 1])))
+        if (gap || hump) && i > from {
+            let w = name[from..i].lower()
+            if w.len() > 3 && w.ends_with("s") && !w.ends_with("ss") { w = w[..w.len() - 1].clone() }
+            words.push(w)
+            from = i
+        }
+        if gap { from = i + 1 }
+        i += 1
+    }
+    std.text.join(words, " ")
+}
+
+/// A web path with its changing parts as `*`, or empty if the text is not one.
+pub fn common_path(text: str) -> str {
+    if !text.starts_with("/") || text.starts_with("//") { return "" }
+    let end = std.text.find(text, "?") ?? text.len()
+    let out = ""
+    let named: u64 = 0
+    for part in text[1..end].clone().split("/") {
+        if part.is_empty() { continue }
+        let bytes = std.bytes.of_str(part)
+        let changes = part.contains(":") || part.contains("{") || part.contains("<") || part.contains("[") || part.contains("*") || bytes.all({ b => is_digit(b) })
+        if !changes && !bytes.all({ b => is_letter(b) || is_digit(b) || b == '-' || b == '_' }) { return "" }
+        if !changes { named += 1 }
+        out.push(if changes { "/*" } else { "/${part.lower()}" })
+    }
+    if named == 0 { "" } else { out }
+}
+
+/// The question's words worth looking for. Words that name a project or only ask are left out.
+pub fn wanted_words(question: str, projects: Vec<str>) -> Vec<str> {
+    let skip: [str; 34] = [
+        "else", "move", "moved", "code", "store", "adding",
+        "chang", "stor", "break", "affect", "els", "work", "mov", "renam", "remov", "add", "delet", "updat", "projec", "project", "cod", "happen", "impact", "switch", "replac", "split",
+        "becom", "instead", "current", "different", "thing", "anything", "everyth", "somewher"
+    ]
+    let own: Vec<str> = []
+    for p in projects { for w in meaning(p.replace("-", " ").replace("_", " ")) { own.push(w.clone()) } }
+    let words = meaning(question)
+    let out: Vec<str> = []
+    for w in words { if !skip.any({ k => k == w }) && !own.contains(w) { out.push(w.clone()) } }
+    // A project's name may be the only thing the question names.
+    if out.is_empty() { for w in words { if own.contains(w) { out.push(w.clone()) } } }
+    out
+}
+
+fn held(text: str, words: Vec<str>) -> u64 {
+    let n: u64 = 0
+    for w in words { if text.contains(w) { n += 1 } }
+    n
+}
+
+/// Every name on a line that could be shared: compound names and web paths.
+fn names_on(line: str, mut out: Vec<str>) {
+    let bytes = std.bytes.of_str(line)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if (b == '"' || b == '\'' || b == '`') && i + 1 < bytes.len() && bytes[i + 1] == '/' {
+            let j = i + 1
+            while j < bytes.len() && bytes[j] != b { j += 1 }
+            let p = common_path(line[(i + 1)..j])
+            if !p.is_empty() {
+                if !out.contains(p) { out.push(p) }
+                i = j + 1
+                continue
+            }
+        }
+        if !is_letter(b) && b != '_' {
+            i += 1
+            continue
+        }
+        let from = i
+        while i < bytes.len() && (is_letter(bytes[i]) || is_digit(bytes[i]) || bytes[i] == '_' || (bytes[i] == '-' && i + 1 < bytes.len() && is_letter(bytes[i + 1]))) { i += 1 }
+        let name = common_name(line[from..i])
+        if name.len() > 3 && !out.contains(name) { out.push(name) }
+    }
+}
+
+/// Reads the gathered projects under `base` and returns the names that go with the question,
+/// closest first. Says whether everything was read.
+pub fn find_links(m: Machine, base: str, projects: Vec<str>, words: Vec<str>) -> (Vec<Link>, bool) needs { std.sys.Fs, std.sys.Process } {
+    let found: Map<str, Link> = Map.new()
+    let read: u64 = 0
+    let whole = true
+    if words.is_empty() { return ([], true) }
+    // One word alone is enough only when the question has no more to go on.
+    let least: u64 = if words.len() == 1 { 1 } else { 2 }
+    for project in projects {
+        let dir = std.path.join(base, project)
+        let .Some((_, list)) = run_plain(m, ["/usr/bin/find", dir.clone(), "-type", "f", "-size", "-${LARGEST_FILE}c"], 30) else {
+            whole = false
+            continue
+        }
+        for path in list.lines() {
+            if read > MOST_SCANNED {
+                whole = false
+                break
+            }
+            let file = path[std.num.min(dir.len() + 1, path.len())..].clone()
+            let base_name = std.path.file_name(file) ?? file
+            if base_name.ends_with(".lock") || base_name.contains("-lock.") || base_name.contains(".min.") || base_name.ends_with(".map") || base_name.ends_with(".svg") { continue }
+            let text = std.sys.Fs.read_text(path) ?? ""
+            read += text.len()
+            if text.is_empty() || held(text.lower(), words) < least { continue }
+            let area = area_of(file)
+            let n: u64 = 0
+            for line in text.lines() {
+                n += 1
+                if line.len() > 2000 || held(line.lower(), words) < least { continue }
+                let names: Vec<str> = []
+                names_on(line, mut names)
+                for name in names {
+                    let score = held(name, words)
+                    if score < least { continue }
+                    let l = found.remove(name) ?? Link { name: name.clone(), score }
+                    // A file is named once for each name, at the first line that has it.
+                    if !l.places.any({ p => p.project == project && p.file == file }) {
+                        if l.places.len() < MOST_PLACES { l.places.push(Spot { project: project.clone(), file: file.clone(), line: n, area: area.clone() }) } else { l.more += 1 }
+                    }
+                    found.insert(name.clone(), l)
+                }
+            }
+        }
+    }
+    let all: Vec<Link> = []
+    for (_, l) in found.entries() { all.push(l.clone()) }
+    // Names in several projects come first, then those closest to the question, then the most used.
+    all.sort_by_key({ l => 1_000_000 - std.num.min(l.projects().len(), 9) * 100_000 - std.num.min(l.score, 9) * 10_000 - std.num.min(l.places.len(), 999) })
+    all.truncate(MOST_LINKS)
+    (all, whole)
+}

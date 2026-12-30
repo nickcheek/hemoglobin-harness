@@ -1,0 +1,176 @@
+/// Shared data types: accounts, the neutral transcript, and the messages that pass between the
+/// window and the background workers.
+namespace hemoglobin
+
+/// How an account reaches its models.
+@derive(Copy, Eq)
+pub enum Backend {
+    /// Anthropic Messages API with an API key.
+    Anthropic
+    /// OpenAI Responses API with an API key.
+    Responses
+    /// Any OpenAI-compatible `/chat/completions` endpoint with an API key.
+    Chat
+    /// The official `claude` program, signed in with a Claude plan.
+    ClaudePlan
+    /// The official `codex` program, signed in with a ChatGPT plan.
+    ChatGptPlan
+}
+
+pub fn Backend.tag(b: Backend) -> str {
+    match b {
+        .Anthropic => "anthropic"
+        .Responses => "responses"
+        .Chat => "chat"
+        .ClaudePlan => "claude-plan"
+        .ChatGptPlan => "chatgpt-plan"
+    }
+}
+
+pub fn Backend.parse(tag: str) -> Option<Backend> {
+    match tag {
+        "anthropic" => .Some(.Anthropic)
+        "responses" => .Some(.Responses)
+        "chat" => .Some(.Chat)
+        "claude-plan" => .Some(.ClaudePlan)
+        "chatgpt-plan" => .Some(.ChatGptPlan)
+        _ => .None
+    }
+}
+
+/// Whether usage counts against a subscription instead of being billed per token.
+pub fn Backend.is_plan(b: Backend) -> bool { b is .ClaudePlan | .ChatGptPlan }
+
+pub struct Account {
+    pub id: str
+    pub name: str
+    pub backend: Backend
+    pub base_url: str = ""
+    pub models: Vec<str> = []
+}
+
+/// What the agent may do without asking.
+@derive(Copy, Eq)
+pub enum Mode {
+    /// Look, never change.
+    ReadOnly
+    /// Ask before every change or command.
+    Ask
+    /// Edit files and run sandboxed commands in the thread's folder without asking.
+    Workspace
+    /// Do anything the user could do on this Mac, without asking or a sandbox.
+    Full
+}
+
+pub fn Mode.tag(m: Mode) -> str {
+    match m { .ReadOnly => "read-only", .Ask => "ask", .Workspace => "workspace", .Full => "full" }
+}
+
+/// The mode as the user sees it.
+pub fn Mode.name(m: Mode) -> str {
+    match m { .ReadOnly => "Read only", .Ask => "Ask first", .Workspace => "Work in folder", .Full => "Full access" }
+}
+
+pub fn Mode.parse(tag: str) -> Mode {
+    match tag { "read-only" => .ReadOnly, "ask" => .Ask, "full" => .Full, _ => .Workspace }
+}
+
+@derive(Copy, Eq)
+pub enum Status { Running, Ok, Failed, Declined }
+
+pub fn Status.tag(s: Status) -> str {
+    match s { .Running => "running", .Ok => "ok", .Failed => "failed", .Declined => "declined" }
+}
+
+pub fn Status.parse(tag: str) -> Status {
+    match tag { "running" => .Running, "ok" => .Ok, "declined" => .Declined, _ => .Failed }
+}
+
+/// One row of a transcript, the same shape whichever model produced it.
+pub enum Entry {
+    User { text: str }
+    Assistant { text: str }
+    Thinking { text: str }
+    Tool { id: str, name: str, title: str, input: str, output: str, status: Status }
+    /// Something the app says, such as a switch of account or an error.
+    Notice { text: str, error: bool }
+}
+
+/// A provider message kept exactly as sent or received, so later requests repeat it byte for byte.
+pub struct Wire {
+    pub account: str
+    pub json: str
+}
+
+@derive(Copy)
+pub struct Usage {
+    pub input: u64 = 0
+    pub cached: u64 = 0
+    pub output: u64 = 0
+}
+
+/// Everything a worker needs for one turn.
+pub struct Job {
+    pub run: u64
+    pub account: Account
+    /// The API key, read from the Keychain just before the turn. Empty for plan accounts.
+    pub key: str = ""
+    pub model: str
+    pub effort: str
+    pub mode: Mode
+    pub cwd: str
+    pub prompt: str
+    /// Earlier conversation this account has not seen, as plain text.
+    pub catch_up: str
+    /// What Hemoglobin remembers, when this conversation does not know it yet.
+    pub memory: str = ""
+    /// The project's rules, checked before every action.
+    pub rules: Rules = Rules {}
+    pub thread: str = ""
+    /// Pinned files, when this conversation does not have them as they are now.
+    pub pins: str = ""
+    pub muted: Vec<str> = []
+    /// Whether this turn may read its folder and nothing else: no commands, no web, no questions.
+    pub closed: bool = false
+    /// What the conversation will know of memory and pinned files after this turn.
+    pub memory_seen: str = ""
+    pub pins_seen: str = ""
+    pub wires: Vec<str>
+    /// The plan program's own session id, or empty for a new one.
+    pub session: str
+    /// How many turns that session has had, so a waiting process is never used when out of date.
+    pub rev: u64 = 0
+}
+
+/// What workers report to the window.
+pub enum Event {
+    Text { run: u64, delta: str }
+    Thinking { run: u64, delta: str }
+    ToolStart { run: u64, id: str, name: str, title: str, input: str }
+    ToolOutput { run: u64, id: str, delta: str }
+    /// `read` is the start of what a reading tool found, when `output` only sums it up.
+    ToolEnd { run: u64, id: str, output: str, status: Status, read: str }
+    /// `rule` names exactly what Always allow would cover; empty when it cannot be repeated.
+    Approval { run: u64, id: str, rule: str, title: str, detail: str }
+    Sent { run: u64, json: str }
+    /// What Hemoglobin told a plan program ahead of the user's words.
+    Told { run: u64, text: str }
+    /// What a plan program says fills its context.
+    Context { thread: str, account: str, used: u64, parts: Vec<Part> }
+    Session { run: u64, id: str }
+    Spent { run: u64, usage: Usage }
+    Notice { run: u64, text: str, error: bool }
+    /// The reply so far is being discarded and asked for again.
+    Retry { run: u64, text: str }
+    /// `limit` is set when the plan or account has run out, so the window can offer another one.
+    Done { run: u64, ok: bool, limit: bool }
+    /// The project's state before a turn. `slow` when the turn did not wait for it.
+    Saved { thread: str, turn: str, tree: str, slow: bool }
+    Compared { thread: str, turn: str, changes: Option<Vec<Change>> }
+    /// A copy of a project for a try on another model, or why there is none.
+    Copied { thread: str, cwd: str, why: str }
+    Models { account: str, ids: Vec<str> }
+    /// The projects for an impact study are copied and searched.
+    Gathered { id: str, sources: Vec<Source>, links: Vec<Link>, whole: bool }
+    SignIn { account: str, signed_in: bool, detail: str }
+}
