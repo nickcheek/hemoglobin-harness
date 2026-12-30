@@ -1,6 +1,6 @@
 /// Subscription accounts. Hemoglobin runs the official `claude` and `codex` programs, which sign in and
 /// talk to their services themselves; Hemoglobin only exchanges messages with them and never reads
-/// their sign-in tokens. A program stays running between turns so the next one starts at once.
+/// their sign-in tokens. A program stays running for a while between turns so the next one starts at once.
 namespace hemoglobin
 
 /// A plan program kept ready for one conversation.

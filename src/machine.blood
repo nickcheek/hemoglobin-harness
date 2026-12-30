@@ -12,6 +12,9 @@ pub struct Machine {
     pub env: Vec<str>
     /// Extra settings for the plan programs, used by tests to point them at a local stand-in.
     pub test_env: Vec<str>
+    /// How long a plan program stays running after its last turn, in thousandths of a second.
+    /// Each one holds a lot of memory. The next message starts it again where it left off.
+    pub keep_ms: u64 = 300_000
 }
 
 pub fn Machine.read() -> Machine needs { std.sys.Env } {
@@ -30,6 +33,7 @@ pub fn Machine.read() -> Machine needs { std.sys.Env } {
         data: std.sys.Env.var("HEMOGLOBIN_DATA") ?? std.path.join(home, "Library/Application Support/Hemoglobin")
         tmp: std.sys.Env.var("TMPDIR") ?? "/private/tmp"
         path: std.sys.Env.var("PATH") ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+        keep_ms: std.text.parse_u64(std.sys.Env.var("HEMOGLOBIN_KEEP_MS") ?? "") ?? 300_000
         home, env, test_env
     }
 }

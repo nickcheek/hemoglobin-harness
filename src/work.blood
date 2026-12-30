@@ -1,12 +1,29 @@
 /// The background workers. Each takes jobs from its own lane until the app quits.
 namespace hemoglobin
 
+/// The next job, or nothing if none comes in time or the queue has closed.
+fn wait_for(h: Hub, lane: u64, ms: u64) -> Option<Work> {
+    let got = h.lanes[lane].recv_timeout(ms * 1_000_000)
+    if move got is .Ok(w) { .Some(move w) } else { .None }
+}
+
 pub fn worker(h: Hub, lane: u64)
     needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs, std.sys.Process }
 {
     let warm: Option<Warm> = .None
     let states: Map<str, str> = Map.new()
-    while (try h.lanes[lane].recv()) is .Ok(work) {
+    loop {
+        let next: Option<Work> = .None
+        if warm.is_some() {
+            next = wait_for(h, lane, h.sys.keep_ms)
+            if next.is_none() && !h.lanes[lane].is_closed() {
+                // Unused for a while, so it gives its memory back.
+                if move warm is .Some(w) { w.stop() }
+                warm = .None
+                continue
+            }
+        } else if (try h.lanes[lane].recv()) is .Ok(w) { next = .Some(move w) }
+        let .Some(work) = move next else { break }
         match move work {
             .Turn(job) => {
                 warm = match job.account.backend {

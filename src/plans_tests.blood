@@ -23,3 +23,60 @@ test "a real program's answer is read, including Claude Code's sign-in" {
         }
     }
 }
+
+test "a plan program is let go once it is idle, and the next message carries on" {
+    provide { std.sys.Host, tls.awslc.Sys, tls.awslc.Live, http.tls.Live, http.DnsLookup, std.tasks.PoolTasks } {
+        let d = std.test.TempDir.with_prefix("hemoglobin")?
+        defer std.test.TempDir.close_quiet(move d)
+        let at = real_path(Machine.read(), "/", d.path())
+        let bin = std.path.join(at, ".local/bin")
+        std.sys.Fs.make_dir_all(bin)?
+        // Notes each start with its number and arguments, and answers every message.
+        let fake = "#!/bin/sh\necho \"$$$$ $$*\" >> '$at/starts'\nwhile read -r l; do case \"$$l\" in *control_request*) continue;; esac\necho '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s1\"}'\necho '{\"type\":\"result\",\"session_id\":\"s1\",\"result\":\"ok\"}'\ndone\n"
+        std.sys.Fs.write_atomic(std.path.join(bin, "claude"), fake)?
+        let _ = output_of(std.sys.argv_command(["/bin/chmod", "+x", std.path.join(bin, "claude")]))
+        let h = Hub.open()?
+        defer h.close()
+        h.sys.home = at.clone()
+        h.sys.keep_ms = 1_000
+        scope {
+            let t = fork { worker(h, 0) }
+            let job = Job {
+                run: 1, account: Account { id: "claude-plan", name: "t", backend: .ClaudePlan }
+                model: "m", effort: "low", mode: .ReadOnly, cwd: at.clone(), prompt: "hi", catch_up: "", wires: [], session: ""
+            }
+            for run in 1..4 {
+                // The second message comes at once. The third waits for the limit, which starts once the
+                // program has had up to three seconds to say how full its context is.
+                if run == 3 { std.sys.Clock.sleep(std.time.millis(6_000)) }
+                if run == 3 {
+                    let pid = starts_in(at)[0].split(" ")[0].clone()
+                    assert !(output_of(std.sys.argv_command(["/bin/ps", "-o", "pid=", "-p", pid.clone()])) ?? "").contains(pid)
+                }
+                job.run = run
+                job.session = if run == 1 { "" } else { "s1" }
+                job.rev = run - 1
+                h.give(0, .Turn(job.clone()))
+                let done = false
+                for _ in 0..1000 {
+                    let events: Vec<Event> = []
+                    h.take(mut events)
+                    for e in move events { if e is .Done { ok, .. } { done = ok } }
+                    if done { break }
+                    std.sys.Clock.sleep(std.time.millis(5))
+                }
+                assert done
+                assert starts_in(at).len() == (if run == 3 { 2 } else { 1 })
+            }
+            assert starts_in(at)[1].contains("--resume s1")
+            h.shut()
+            t.join_ok()
+        }
+    }
+}
+
+priv fn starts_in(at: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for l in (std.sys.Fs.read_text(std.path.join(at, "starts")) ?? "").lines() { out.push(l.clone()) }
+    out
+}
