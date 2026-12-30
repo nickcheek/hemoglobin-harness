@@ -53,6 +53,19 @@ It is a native Mac app with no web view, and all of its code is written in [Bloo
 - **[Session check](docs/guide.md#session-check).** Points out repeated failures and claims nothing supports, asks a second model, or tries the request again on another one.
 - **Undo** for deleted threads and closed tabs.
 
+## Small and fast
+
+| | |
+|---|---|
+| **Download** | 3.4 MB |
+| **Installed app** | 6.6 MB, with no extra libraries to install |
+| **Opens in** | about 0.25 seconds |
+| **Memory when just opened** | 49 MB, after a brief peak of 279 MB during launch |
+| **Processor use when idle** | none measured once it settles |
+| **Delay added to each piece of a reply** | about 1 millisecond |
+
+<sub>Version 1.0 on an M4 Max with macOS 27.3. Slower Macs will take longer, and memory grows with use. The reply delay leaves out the network and the model. Subscriptions also run the <code>claude</code> or <code>codex</code> program, which is not counted here.</sub>
+
 ## Get started
 
 **[Download Hemoglobin](https://github.com/nickcheek/hemoglobin-harness/releases/latest)** for a Mac with Apple silicon and macOS 15 or later. Open the zip and move the app to your Applications folder. It is signed and notarized by Apple.
