@@ -1,6 +1,6 @@
 # Hemoglobin
 
-**Created with [Blood lang](https://blood-lang.org/).**
+**An AI harness for the Mac, created with [Blood lang](https://blood-lang.org/).**
 
 > [!IMPORTANT]
 > **NO ANALYTICS. None. Of any kind.**
@@ -9,7 +9,7 @@
 >
 > Those providers, and the `claude` and `codex` programs if you use a subscription, are separate from Hemoglobin and have their own privacy policies and settings.
 
-A personal AI agent for the Mac that is not tied to any one model. Start a task with Claude, carry on with GPT and finish on a model running on your own Mac. The conversation, memory, permissions and workflows stay with you.
+Hemoglobin is a personal AI harness: the app around the models, which gives them tools, memory, permissions and a place to work. It is not tied to any one model. Start a task with Claude, carry on with GPT and finish on a model running on your own Mac. The conversation, memory, permissions and workflows stay with you.
 
 It is a native Mac app with no web view. All of the app's code is written in Blood, which is also where the name comes from.
 
