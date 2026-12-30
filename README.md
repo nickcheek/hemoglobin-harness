@@ -119,6 +119,10 @@ The model providers, and the `claude` and `codex` programs if you use a subscrip
 
 If you find a security problem, please report it privately through the repository's Security tab, not in a public issue.
 
+## License
+
+[MIT](LICENSE). The app also includes other open source software, listed in [THIRD-PARTY.txt](THIRD-PARTY.txt).
+
 ---
 
 <p align="center"><b>Created with <a href="https://blood-lang.org/">Blood lang</a>.</b></p>
