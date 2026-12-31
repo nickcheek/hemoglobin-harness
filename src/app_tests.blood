@@ -420,3 +420,121 @@ test "a request that Read only held back offers the way on" {
     t.rows.push(row("user", "never mind"))
     assert !held_back(t)
 }
+
+/// Sends one click or key to the window, with either mouse button, and draws the result.
+fn poke(h: Hub, mut w: ui.Scene<Msg>, mut s: App, ev: ui.Input, button: ui.Button)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Process, ui.desktop.CredentialHost, ui.desktop.Host }
+{
+    let (drv, pump) = ui.engine.InputDriver.begin_input_with_meta(mut w, ev, 0, ui.engine.InputMeta { button })
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                draw(s, mut w.draft)
+                pump = drv.after_draw(mut w)
+            }
+            .On { msg } => {
+                let cmds = ui.dispatch_prepare(mut w)
+                update(h, mut s, msg, mut cmds)
+                ui.dispatch_enqueue(mut w, move cmds)
+                pump = drv.after_on(mut w)
+            }
+        }
+    }
+    let sh = ui.FakeShell {}
+    for _ in 0..2 {
+        w.pending = ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    }
+}
+
+/// The middle of something on screen.
+fn middle_of(w: ui.Scene<Msg>, id: ui.Id) -> (f32, f32) {
+    let r = w.rect_of(id) ?? ui.Rect { x: -1.0, y: -1.0, w: 0.0, h: 0.0 }
+    (r.x + r.w / 2.0, r.y + r.h / 2.0)
+}
+
+test "a right-clicked thread can be renamed, on every tab and after reopening" {
+    provide { std.sys.Host, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory } {
+        let d = std.test.TempDir.with_prefix("hemoglobin")?
+        defer std.test.TempDir.close_quiet(move d)
+        let h = Hub.open()?
+        defer h.close()
+        h.sys.home = d.path().clone()
+        h.sys.data = std.path.join(d.path(), "data")
+        let s = sample()
+        s.settings.threads = [
+            Listing { id: "t9", title: "Old", cwd: "/tmp", updated: 9 }
+            Listing { id: "t2", title: "Old", cwd: "/tmp", updated: 2, group: "t1" }
+            Listing { id: "t1", title: "Old", cwd: "/tmp", updated: 1 }
+        ]
+        s.loaded = [Thread { id: "t9", title: "Old", cwd: "/tmp", account: "openai", model: "gpt-6.2-sol", rows: [row("user", "Hi")] }]
+        s.current = "t9"
+        // The other thread's tabs are only on disk.
+        for id in ["t1", "t2", "t9"] { assert save_thread(h.sys, Thread { id: id.clone(), title: "Old", cwd: "/tmp", account: "openai", rows: [row("user", "Hi")] }) }
+
+        let w = ui.Scene.open<Msg>(512, 1080.0, 760.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let list = ui.key("root").child("side").child("threads")
+        let (x, y) = middle_of(w, list.child("t2"))
+        assert x > 0.0
+        poke(h, mut w, mut s, .Down { x, y }, .Right)
+        poke(h, mut w, mut s, .Up { x, y }, .Right)
+        assert s.menu == .Chat && s.picked == "t1" && s.current == "t9"
+        let entry = ui.key("chat").child("list").child("rename")
+        let r = w.rect_of(entry) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        // The menu opens at the pointer.
+        assert r.x >= x && r.x < x + 12.0 && r.y >= y && r.y < y + 12.0
+        let (rx, ry) = middle_of(w, entry)
+        poke(h, mut w, mut s, .Down { x: rx, y: ry }, .Left)
+        poke(h, mut w, mut s, .Up { x: rx, y: ry }, .Left)
+        assert s.menu == .None && s.naming == "t1" && s.title_field.value == "Old"
+        assert w.focused() == list.child("t2").child("title")
+        // The old name is selected, so typing replaces it. A report from a worker leaves it alone.
+        poke(h, mut w, mut s, .Commit { text: "Better name" }, .Left)
+        let cmds = ui.Cmds.new<Msg>()
+        update(h, mut s, .Wake, mut cmds)
+        poke(h, mut w, mut s, .Key { key: .Enter }, .Left)
+        assert s.naming.is_empty() && s.settings.threads.len() == 3
+        assert s.settings.threads[0].title == "Old" && s.settings.threads[1].title == "Better name" && s.settings.threads[2].title == "Better name"
+        assert load_settings(h.sys).threads[1].title == "Better name"
+        // A tab that was closed at the time has the new name when it opens.
+        update(h, mut s, .Open(2), mut cmds)
+        let t = s.thread() ?? 99
+        assert s.loaded[t].id == "t1" && s.loaded[t].title == "Better name" && s.loaded[t].rows.len() == 1
+
+        // Escape changes nothing, nor does an empty name, and clicking elsewhere keeps what was typed.
+        update(h, mut s, .Rename("t9"), mut cmds)
+        s.title_field.set("No")
+        poke(h, mut w, mut s, .Move { x: 600.0, y: 300.0 }, .Left)
+        poke(h, mut w, mut s, .Focus { id: list.child("t9").child("title") }, .Left)
+        assert w.focused() == list.child("t9").child("title") && s.naming == "t9"
+        poke(h, mut w, mut s, .Key { key: .Escape }, .Left)
+        assert s.naming.is_empty() && s.settings.threads[0].title == "Old"
+        update(h, mut s, .Rename("t9"), mut cmds)
+        s.title_field.set("  ")
+        update(h, mut s, .KeepTitle, mut cmds)
+        assert s.settings.threads[0].title == "Old"
+        update(h, mut s, .Rename("t9"), mut cmds)
+        s.title_field.set("Kept")
+        update(h, mut s, .Open(0), mut cmds)
+        assert s.settings.threads[0].title == "Kept" && s.current == "t9"
+
+        // A left click still opens a thread, and the menu can delete one.
+        let (ax, ay) = middle_of(w, list.child("t2"))
+        poke(h, mut w, mut s, .Down { x: ax, y: ay }, .Left)
+        poke(h, mut w, mut s, .Up { x: ax, y: ay }, .Left)
+        assert s.current == "t2" && s.menu == .None
+
+        // A name given before the first message is kept.
+        update(h, mut s, .NewThread, mut cmds)
+        let fresh = s.home()
+        update(h, mut s, .Rename(fresh), mut cmds)
+        s.title_field.set("Planned")
+        update(h, mut s, .KeepTitle, mut cmds)
+        s.field.set("Hello there")
+        update(h, mut s, .Submit, mut cmds)
+        assert s.settings.threads[0].title == "Planned"
+    }
+}

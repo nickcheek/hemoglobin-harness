@@ -2,7 +2,7 @@
 namespace hemoglobin
 
 @derive(Copy, Eq)
-pub enum Menu { None, Account, Model, Effort, Mode, Tab }
+pub enum Menu { None, Account, Model, Effort, Mode, Tab, Chat }
 
 pub enum Msg {
     Wake
@@ -10,6 +10,13 @@ pub enum Msg {
     NewThread
     /// Deletes the thread whose first tab this is, with all its tabs.
     DropThread(str)
+    /// Opens the menu for the thread whose first tab this is, where it was right-clicked.
+    ChatMenu { home: str, x: f32, y: f32 }
+    /// Starts renaming that thread, in the sidebar.
+    Rename(str)
+    TypeTitle(ui.FieldChange)
+    KeepTitle
+    LeaveTitle
     /// Brings back what was deleted last.
     Undelete
     PickFolder
@@ -96,6 +103,13 @@ pub struct App {
     pub above: str = ""
     pub field: ui.TextField = ui.TextField {}
     pub menu: Menu = .None
+    /// The thread the right-click menu is for, and where the menu goes.
+    pub picked: str = ""
+    pub spot_x: f32 = 0.0
+    pub spot_y: f32 = 0.0
+    /// The thread being renamed, or empty, and its new name.
+    pub naming: str = ""
+    pub title_field: ui.TextField = ui.TextField {}
     pub accounts_open: bool = false
     pub unfolded: Vec<str> = []
     pub new_name: ui.TextField = ui.TextField {}
@@ -555,6 +569,20 @@ fn empty_deleted(m: Machine, mut s: App) needs { std.sys.Fs } {
     }
 }
 
+/// Gives the thread being renamed its new name, on every tab. An empty name changes nothing.
+fn keep_title(m: Machine, mut s: App) needs { std.sys.Fs } {
+    if s.naming.is_empty() { return }
+    let home = std.mem.take(mut s.naming)
+    let title = clipped(one_line(s.title_field.value), 200)
+    if title.is_empty() { return }
+    for l in mut s.settings.threads { if home_of(l) == home {
+        l.title = title.clone()
+        // Tabs that are not in memory take the name from the list when they open.
+        for t in mut s.loaded { if t.id == l.id { t.title = title.clone() } }
+    } }
+    if !save_settings(m, s.settings) { s.note = "Could not save the new name. Check free disk space." }
+}
+
 /// Frees threads that are neither on screen nor working.
 fn trim_loaded(mut s: App) {
     let keep: Vec<Thread> = []
@@ -597,6 +625,8 @@ pub fn update(h: Hub, mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
 {
     let m = h.sys
     if !(msg is .Wake | .Show(_)) { s.menu = .None }
+    // Doing anything else keeps the name typed so far.
+    if !(msg is .Wake | .Show(_) | .TypeTitle(_) | .LeaveTitle) { keep_title(m, mut s) }
     // Two more frames: one to measure what changed, one to show it scrolled into place.
     s.settle = 2
     match move msg {
@@ -606,7 +636,7 @@ pub fn update(h: Hub, mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             let (asking, running) = (s.pending.len(), s.runs.len())
             for e in move events { take_event(h, mut s, e) }
             // The composer moves when an approval card comes or goes, and would lose the keyboard.
-            if !s.accounts_open && (s.pending.len() != asking || s.runs.len() != running) { cmds.focus(composer_id()) }
+            if !s.accounts_open && s.naming.is_empty() && (s.pending.len() != asking || s.runs.len() != running) { cmds.focus(composer_id()) }
         }
         .Open(i) => {
             s.accounts_open = false
@@ -643,6 +673,28 @@ pub fn update(h: Hub, mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .NoFolder => {
             let cwd = s.loose.clone()
             use_folder(m, mut s, cwd)
+            cmds.focus(composer_id())
+        }
+        .ChatMenu { home, x, y } => {
+            s.menu = .Chat
+            s.picked = home
+            s.spot_x = x
+            s.spot_y = y
+        }
+        .Rename(home) => {
+            // The sidebar shows a thread by its latest tab.
+            for l in s.settings.threads { if home_of(l) == home {
+                s.title_field.set(l.title)
+                s.title_field.select_all()
+                cmds.focus(ui.key("root").child("side").child("threads").child(l.id).child("title"))
+                break
+            } }
+            s.naming = home
+        }
+        .TypeTitle(change) => { let _ = s.title_field.apply_change(change) }
+        .KeepTitle => cmds.focus(composer_id())
+        .LeaveTitle => {
+            s.naming = ""
             cmds.focus(composer_id())
         }
         .DropThread(home) => {

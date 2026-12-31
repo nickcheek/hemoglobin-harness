@@ -182,9 +182,14 @@ pub fn load_thread(m: Machine, id: str) -> Option<Thread> needs { std.sys.Fs } {
 /// Opens a thread from the list. One with no messages yet has no file, so it is made again from
 /// its entry. Nothing means a saved file is missing or damaged.
 pub fn reopen(m: Machine, l: Listing) -> Option<Thread> needs { std.sys.Fs } {
-    if load_thread(m, l.id) is .Some(t) { return .Some(t) }
+    // The list has the latest name: a thread can be renamed while its tabs are closed.
+    let title = if l.title == "New thread" { "" } else { l.title.clone() }
+    if load_thread(m, l.id) is .Some(t) {
+        if !title.is_empty() { t.title = title }
+        return .Some(t)
+    }
     if l.updated != 0 || (std.sys.Fs.exists(thread_path(m, l.id)) ?? true) { return .None }
-    .Some(Thread { id: l.id.clone(), cwd: l.cwd.clone(), account: l.account.clone(), model: l.model.clone() })
+    .Some(Thread { id: l.id.clone(), title, cwd: l.cwd.clone(), account: l.account.clone(), model: l.model.clone() })
 }
 
 /// Dollars per million tokens as (fresh input, cached input, output), in thousandths.

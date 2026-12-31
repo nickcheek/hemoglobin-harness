@@ -116,15 +116,17 @@ pub fn draw(s: App, mut v: ui.View<Msg>) {
             }
             // Drawn over the thread, so a tab is always what a click there reaches.
             if !s.accounts_open && !s.page.open && !s.look.open && !s.probe.open && !s.shelf.open && !s.impact.open && s.thread() is .Some(t) { header(s, mut v, s.loaded[t]) }
-            if s.menu == .Tab { tab_menu(s, mut v) } else if s.menu != .None && s.thread() is .Some(t) { floating_menu(s, mut v, s.loaded[t]) }
+            if s.menu == .Tab { tab_menu(s, mut v) } else if s.menu != .None && s.menu != .Chat && s.thread() is .Some(t) { floating_menu(s, mut v, s.loaded[t]) }
         }
     }
+    // Over the whole window, so it can open anywhere in the sidebar.
+    if s.menu == .Chat { chat_menu(s, mut v) }
     v.key(ui.KeyIn.Char { ch: 'n' }, ui.Mods { cmd: true }, .NewThread)
     v.key(ui.KeyIn.Char { ch: 'o' }, ui.Mods { cmd: true }, .PickFolder)
     if !s.accounts_open && !s.page.open && !s.look.open && !s.probe.open && !s.shelf.open && !s.impact.open && s.thread().is_some() { v.key(ui.KeyIn.Char { ch: 'w' }, ui.Mods { cmd: true }, .CloseTab(s.current.clone())) }
     v.key(ui.KeyIn.Char { ch: ',' }, ui.Mods { cmd: true }, .Accounts(!s.accounts_open))
     v.key(ui.KeyIn.Char { ch: '.' }, ui.Mods { cmd: true }, .Stop)
-    v.key(ui.KeyIn.Escape, ui.Mods {}, if s.accounts_open { .Accounts(false) } else if s.page.open { .Page(.Open(false)) } else if s.look.open { .Look(.Open(false)) } else if s.probe.open { .Probe(.Open(false)) } else if s.shelf.open { .Flow(.Open(false)) } else if s.impact.open { .Impact(.Open(false)) } else { .Show(.None) })
+    v.key(ui.KeyIn.Escape, ui.Mods {}, if s.menu == .Chat { .Show(.None) } else if !s.naming.is_empty() { .LeaveTitle } else if s.accounts_open { .Accounts(false) } else if s.page.open { .Page(.Open(false)) } else if s.look.open { .Look(.Open(false)) } else if s.probe.open { .Probe(.Open(false)) } else if s.shelf.open { .Flow(.Open(false)) } else if s.impact.open { .Impact(.Open(false)) } else { .Show(.None) })
 }
 
 fn sidebar(s: App, mut v: ui.View<Msg>) {
@@ -207,6 +209,17 @@ fn thread_row(s: App, mut v: ui.View<Msg>, i: u64) {
         busy = busy || b
         asks = asks || a
     }
+    if s.naming == home {
+        v.row(l.id, ui.Box { h: .Fixed { pt: 30.0 }, align: .Center }) { mut v =>
+            let st = v.style(ui.Style {
+                pad: ui.Insets.xy(9.0, 4.0), radius: 7.0, focus_for: v.scope_id().child("title"), bg: .Some(k.bg), border_w: 1.0, border: .Some(k.accent), color: .Some(k.text)
+            })
+            v.text_field("title", "Thread name", s.title_field, ui.FieldSpec { h: .Fixed { pt: 28.0 }, font: .Some(type_of(13.0, ui.FACE_REGULAR, 18.0)), style: st, follow_caret: true }, { move c => Msg.TypeTitle(c) })
+            v.on_key(.Enter, ui.Mods {}, .KeepTitle)
+            v.on_key(.Escape, ui.Mods {}, .LeaveTitle)
+        }
+        return
+    }
     let st = v.style(ui.Style { pad: ui.Insets { left: 10.0, top: 0.0, right: 4.0, bottom: 0.0 }, radius: 8.0, bg: if on { .Some(k.picked) } else { .None }, hover_bg: .Some(if on { k.picked } else { k.wash }) })
     v.row(l.id, ui.Box { h: .Fixed { pt: 30.0 }, gap: 8.0, align: .Center, style: st }) { mut v =>
         press(mut v, l.title, .Open(i))
@@ -217,6 +230,27 @@ fn thread_row(s: App, mut v: ui.View<Msg>, i: u64) {
         state_mark(mut v, busy, asks)
         // A working thread is stopped before it can be deleted.
         if !busy && !asks { icon_button(mut v, "delete", "Delete ${l.title}", "trash", 22.0, 10.5, k.faint, .None, 6.0, .DropThread(home.clone())) }
+    }
+    v.on_input_masked(ui.InputMask.of(.Down)) { move e =>
+        if e.kind is .Down { button: .Right, .. } { .Send(Msg.ChatMenu { home: home.clone(), x: e.rect.x + e.x, y: e.rect.y + e.y }) } else { .Pass }
+    }
+}
+
+/// What can be done with a thread, where it was right-clicked.
+fn chat_menu(s: App, mut v: ui.View<Msg>) {
+    let k = ink()
+    let working = false
+    for t in s.tabs(s.picked) { working = working || s.busy(s.settings.threads[t].id) }
+    let (x, y) = (s.spot_x, s.spot_y)
+    let layer = v.style(ui.Style { overlay: true, pad: ui.Insets { left: x, top: std.num.max(std.num.min(y, v.height() - 90.0), 0.0), right: 0.0, bottom: 0.0 } })
+    let pop = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x2B2D32u32, 1.0)), radius: 10.0, border_w: 1.0, border: .Some(k.line), pad: ui.Insets.all(5.0), shadow_blur: 28.0, shadow_dy: 10.0, shadow_alpha: 0.5 })
+    v.col("chat", ui.Box { w: .Fill, h: .Fill, style: layer }) { mut v =>
+        press(mut v, "Close menu", .Show(.None))
+        v.col("list", ui.Box { w: .Fixed { pt: 170.0 }, style: pop }) { mut v =>
+            menu_row(mut v, "rename", "Rename", "", "pencil", k.soft, false, .Rename(s.picked.clone()))
+            // A working thread is stopped before it can be deleted.
+            if !working { menu_row(mut v, "delete", "Delete", "", "trash", k.soft, false, .DropThread(s.picked.clone())) }
+        }
     }
 }
 
@@ -784,7 +818,7 @@ fn choices(s: App, t: Thread) -> Vec<(Menu, str, Vec<str>)> {
 }
 
 fn picked(which: Menu, i: u64) -> Msg {
-    match which { .None | .Tab => .Show(.None), .Account => .PickAccount(i), .Model => .PickModel(i), .Effort => .PickEffort(i), .Mode => .PickMode(i) }
+    match which { .None | .Tab | .Chat => .Show(.None), .Account => .PickAccount(i), .Model => .PickModel(i), .Effort => .PickEffort(i), .Mode => .PickMode(i) }
 }
 
 const MODE_SYMBOLS: [str; 4] = ["eye", "hand.raised", "folder", "exclamationmark.shield"]

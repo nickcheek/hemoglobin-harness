@@ -115,7 +115,7 @@ While it is on, the tab's model leads. For each message it either does the work 
 
 Every tab has a close button, and Cmd+W closes the open one. Stop a working tab first. Closing a thread's only tab keeps the thread in the list.
 
-To delete a thread with all its tabs, click the trash icon beside it in the sidebar. Undo appears at the bottom of the sidebar, for the last thread deleted or the last of several tabs closed. A working thread has to be stopped first.
+To rename a thread, right-click it in the sidebar and choose **Rename**. Press Return to keep the new name or Escape to leave it as it was. To delete a thread with all its tabs, click the trash icon beside it, or right-click it and choose **Delete**. Undo appears at the bottom of the sidebar, for the last thread deleted or the last of several tabs closed. A working thread has to be stopped first.
 
 Tabs in a thread share one folder, so two models changing the same files at once can overwrite each other.
 
